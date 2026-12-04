@@ -52,3 +52,5 @@ htmlcov/
 
 # AI tooling scratch
 .ai/
+# Claude Code local settings and worktrees
+.claude/

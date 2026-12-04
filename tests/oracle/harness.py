@@ -131,7 +131,8 @@ def render_reference_chart(spec: ChartSpec, frame: pd.DataFrame, x_info: ColumnI
     """정적 렌더의 정답: 원본 전체를 matplotlib 자동 스케일로 그린 완성 차트.
 
     눈금만 서버 눈금 서비스로 붙인다 (matplotlib 기본 눈금과 라벨이 달라 그림 크기가
-    달라지는 것을 막기 위해서다). 축 범위는 matplotlib이 원본으로 정한 값을 읽어 쓴다.
+    달라지는 것을 막기 위해서다). x범위는 spec에 지정한 값, 없으면 matplotlib이 원본으로
+    정한 값이다.
     """
     painter = MatplotlibRenderer()
     drawings = raw_drawings(spec, frame)
@@ -146,7 +147,7 @@ def render_reference_chart(spec: ChartSpec, frame: pd.DataFrame, x_info: ColumnI
     width_px, height_px = painter.plot_area_px(spec)
     ticks = AxisTicks(x=x_ticks(spec, x_info, view, width_px), y={"y": y_ticks(y_range, height_px)})
     with matplotlib.rc_context({"path.simplify": False}):
-        return painter.render_chart(spec, drawings, None, None, ticks)
+        return painter.render_chart(spec, drawings, view, None, ticks)
 
 
 async def diff_tiles_against_reference(

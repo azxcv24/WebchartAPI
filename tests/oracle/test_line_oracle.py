@@ -9,10 +9,13 @@ import pandas as pd
 import pytest
 
 from webchart.application.pyramids import build_pyramid
-from webchart.application.windows import lattice_for
+from webchart.application.windows import fetch_view_windows, lattice_for, snap_auto_view
 from webchart.config import settings
+from webchart.domain.geometry import BucketGrid, XRange
+from webchart.domain.y_range import autoscale_bounds
+from webchart.infrastructure import pyramid_store
 from webchart.models.dataset import ColumnKind
-from webchart.services.data.access import get_dataset_meta
+from webchart.services.data.access import get_dataset_meta, raw_store
 from webchart.services.render.matplotlib_renderer import MatplotlibRenderer
 from webchart.testing.raster import compare_envelopes, decode_png, ink_mask
 from webchart.testing.synthetic import X_COLUMN, SyntheticSpec, generate
@@ -225,6 +228,54 @@ def test_static_render_from_pyramid_is_marked_approximate(client, monkeypatch):
     assert headers["X-Webchart-Exact"] == "false"
     assert headers["X-Webchart-Source"].startswith("pyramid:L")
     assert diff.max_deviation_px <= 3, diff.summary()
+
+
+def test_static_auto_range_snaps_to_pyramid_and_is_exact(client, monkeypatch):
+    """x범위를 지정하지 않으면 자동 범위를 최상세 버킷 경계에 맞춘다 (1픽셀 미만으로 넓힌다).
+
+    원본이 예산을 넘어도 열 경계에 걸친 버킷이 없어, 원본을 읽지 않고 정확하다.
+    정답은 같은 (맞춘) x범위로 원본 전체를 그린 그림이다.
+    """
+    monkeypatch.setattr(pyramid_store, "MIN_ROWS_PER_FINEST_BUCKET", 1)  # 최상세 버킷을 촘촘하게
+    frame = generate(MULTI)
+    ingest(frame, "static-snapped")
+    build_pyramid("static-snapped", X_COLUMN, columns=MULTI.y_columns)
+    monkeypatch.setattr(settings, "exact_raw_row_budget", 1_000)
+    meta = get_dataset_meta("static-snapped")
+    x_info = next(c for c in meta.columns if c.name == X_COLUMN)
+    spec = line_spec("static-snapped", MULTI.y_columns).model_copy(
+        update={"width": 400, "height": 300}
+    )
+    width_px, _ = MatplotlibRenderer().plot_area_px(spec)
+
+    auto = XRange(*autoscale_bounds(x_info.min_numeric, x_info.max_numeric))
+    snapped = snap_auto_view(meta, X_COLUMN, MULTI.y_columns, auto, width_px)
+    assert snapped != auto
+    assert snapped.start <= auto.start and snapped.end >= auto.end
+    assert (snapped.width - auto.width) / auto.width * width_px <= 1
+
+    # 열별 집계가 원본 즉석 집계와 같다 (원본은 읽지 않는다)
+    grid = BucketGrid.covering(snapped, width_px)
+    windows = fetch_view_windows(meta, X_COLUMN, MULTI.y_columns, grid)
+    assert windows.is_exact and "+raw" not in windows.source
+    expected_stats = raw_store(meta).aggregate(X_COLUMN, MULTI.y_columns, grid)
+    for name in MULTI.y_columns:
+        actual_stats = windows.windows[name].stats
+        for field in ("count", "first_y", "last_y", "min_x", "min_y", "max_x", "max_y"):
+            np.testing.assert_array_equal(
+                getattr(actual_stats, field), getattr(expected_stats[name].stats, field), field
+            )
+
+    response = client.post("/api/v1/charts/render", json=spec.model_dump(mode="json"))
+    assert response.status_code == 200, response.text
+    assert response.headers["X-Webchart-Exact"] == "true"
+    assert response.headers["X-Webchart-Source"] == f"pyramid:L{meta.pyramids[X_COLUMN].max_level}"
+    reference = spec.model_copy(
+        update={"x_axis": spec.x_axis.model_copy(update={"range": snapped.as_tuple()})}
+    )
+    expected = ink_mask(decode_png(render_reference_chart(reference, frame, x_info)))
+    actual = ink_mask(decode_png(response.content))
+    assert_no_distortion(compare_envelopes(expected, actual, TOLERANCE_PX, STROKE_REACH_PX))
 
 
 def test_static_render_aligned_with_pyramid_is_exact(client, monkeypatch):

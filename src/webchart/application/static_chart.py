@@ -3,7 +3,9 @@
 타일과 같은 파이프라인을 쓴다. 다른 점은 격자가 요청한 x범위·차트 크기에서 나온다는 것뿐이다.
 
 1. plan: 차트의 데이터 영역 폭(px) = 버킷 수. x범위를 지정하지 않으면 x 전체 + 여백 5%
-   (matplotlib 자동 스케일과 같다). y범위 기본 정책은 VIEWPORT (보이는 데이터에 맞춤)
+   (matplotlib 자동 스케일과 같다). 원본이 예산을 넘어 피라미드로 그릴 때는 이 자동 범위를
+   피라미드 최상세 버킷 경계에 맞춰 1픽셀 미만으로 넓힌다 (정확하게 그리기 위해,
+   windows.snap_auto_view). y범위 기본 정책은 VIEWPORT (보이는 데이터에 맞춤)
 2. fetch: application/windows.py, density.py가 원본·피라미드 중 고른다 (exact, source 결정)
 3. project: 레이어 레지스트리 (application/layers.py)
 4. paint: 축·제목·범례가 있는 완성 차트. 눈금은 서버 눈금 서비스 (application/axes.py)
@@ -18,7 +20,7 @@ import pandas as pd
 from webchart.application.axes import x_ticks, y_ticks
 from webchart.application.density import fetch_view_density
 from webchart.application.layers import LayerDrawing, project_layers
-from webchart.application.windows import fetch_view_windows
+from webchart.application.windows import fetch_view_windows, snap_auto_view
 from webchart.application.y_ranges import resolve_y_ranges
 from webchart.core.concurrency import paint
 from webchart.core.metrics import metrics, source_kind
@@ -74,6 +76,8 @@ def _render(spec: ChartSpec) -> RenderedChart:
 
     width_px, height_px = _painter.plot_area_px(spec)
     x_view = _x_view(spec, x_info)
+    if spec.x_axis.range is None:
+        x_view = snap_auto_view(meta, x_column, spec.data_columns, x_view, width_px)
     grid = BucketGrid.covering(x_view, width_px)
     windows = fetch_view_windows(meta, x_column, spec.data_columns, grid)
     y_ranges = resolve_y_ranges(

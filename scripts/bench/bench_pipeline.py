@@ -194,6 +194,8 @@ def main() -> None:
 
     work_dir = args.work_dir or Path(tempfile.mkdtemp(prefix="webchart-bench-"))
     os.environ["WEBCHART_DATA_DIR"] = str(work_dir)
+    # 피라미드 없는 원본 경로도 재야 하므로 자동 빌드(와 그동안의 503)를 끈다
+    os.environ.setdefault("WEBCHART_PYRAMID_AUTO_MIN_ROWS", "0")
     try:
         results = run(args.rows, args.series, args.chunk_rows)
         print_table(args.rows, args.series, results)
