@@ -100,6 +100,9 @@ $("setup").addEventListener("submit", async (event) => {
   chart = new WebChart($("chart"), {
     sessionId: session.session_id, apiKey: $("api-key").value || undefined, domain,
   });
+  chart.onNotice = () => {
+    $("status").textContent = "피라미드를 만드는 중이다. 끝나면 화면이 저절로 나타난다…";
+  };
   chart.onFrameEnd = (end) => {
     const nodes = $("chart").querySelectorAll("*").length + 1;
     $("status").textContent =

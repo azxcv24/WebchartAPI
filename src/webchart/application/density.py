@@ -2,13 +2,15 @@
 
 경로 선택은 windows.py와 같은 원칙이다.
 1. 밀도 피라미드가 있고 요청 격자와 정렬되면(열 경계·y범위·행 수) → 피라미드 (정확)
-2. 원본 읽기량이 예산 안이거나 피라미드가 없으면 → 원본을 로우그룹씩 읽어 센다 (정확)
+2. 원본 읽기량이 예산 안이거나 피라미드가 없으면 → 원본을 로우그룹씩 읽어 센다 (정확).
+   피라미드가 없는데 예산을 넘고 자동 피라미드 대상이면 PyramidBuildingError(503)
 3. 그 외 → 피라미드 셀을 픽셀로 다시 묶는다 (근사, exact=false)
 """
 
 import math
 from dataclasses import dataclass
 
+from webchart.application.pyramid_jobs import require_pyramid
 from webchart.application.windows import SOURCE_RAW, usable_pyramid
 from webchart.config import settings
 from webchart.domain.geometry import BucketGrid, PixelLattice, TileAddress
@@ -58,6 +60,8 @@ def fetch_view_density(
             return DensityResult(density, True, f"pyramid:D{level}")
 
     store = raw_store(meta)
+    if reader is None:
+        require_pyramid(meta, x_column, store.estimate_rows(x_column, grid.x_range), budget)
     if reader is None or level is None or store.estimate_rows(x_column, grid.x_range) <= budget:
         return DensityResult(_raw_density(meta, x_column, y_column, grid, y_range, rows), True,
                              SOURCE_RAW)  # fmt: skip

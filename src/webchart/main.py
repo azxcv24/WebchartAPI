@@ -3,9 +3,10 @@
 import importlib.metadata
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.exception_handlers import http_exception_handler
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import PlainTextResponse, Response
 
 from webchart.api import viewer
 from webchart.api.middleware import RateLimitMiddleware, RequestIdMiddleware, TimingMiddleware
@@ -14,6 +15,7 @@ from webchart.application.live import RedisEventRelay, dataset_events
 from webchart.cache.redis_cache import close_redis, init_redis
 from webchart.config import settings
 from webchart.core.concurrency import init_render_pool, shutdown_render_pool
+from webchart.core.errors import WebchartError, webchart_error_to_http
 from webchart.core.logging import setup_logging
 from webchart.core.metrics import metrics
 from webchart.services.ingest.clickhouse import ClickHouseIngestBackend
@@ -97,6 +99,12 @@ def create_app() -> FastAPI:
 
     app.include_router(api_router)
     app.include_router(viewer.router)
+
+    @app.exception_handler(WebchartError)
+    async def webchart_error(request: Request, error: WebchartError) -> Response:
+        """엔드포인트가 직접 바꾸지 않은 WebchartError도 정해진 상태 코드로 응답한다
+        (예: 임베드 타일의 PYRAMID_BUILDING → 503 + Retry-After)."""
+        return await http_exception_handler(request, webchart_error_to_http(error))
 
     @app.get("/health")
     async def health():

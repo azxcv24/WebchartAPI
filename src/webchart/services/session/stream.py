@@ -26,6 +26,7 @@ from webchart.api.auth import hash_api_key, ws_api_key
 from webchart.application.axes import x_ticks, y_ticks
 from webchart.application.interaction import nearest_points, range_summary
 from webchart.application.live import DataAppended, dataset_events
+from webchart.application.pyramid_jobs import auto_pyramid_pending
 from webchart.application.tiles import (
     FramePlan,
     RenderedTile,
@@ -36,7 +37,7 @@ from webchart.application.tiles import (
 from webchart.application.windows import lattice_for
 from webchart.config import settings
 from webchart.core.concurrency import run_in_thread
-from webchart.core.errors import WebchartError
+from webchart.core.errors import PyramidBuildingError, WebchartError
 from webchart.domain.geometry import MAX_ZOOM, ScreenTransform, TileAddress, XRange
 from webchart.domain.ticks import Tick
 from webchart.models.dataset import DatasetMeta
@@ -234,6 +235,9 @@ async def _stream_frame(connection: Connection, request: ViewportRequest) -> Non
         return
 
     try:
+        if auto_pyramid_pending(connection.meta, spec.x_axis.column):
+            # 연결을 연 뒤 피라미드가 다 만들어졌을 수 있다 (자동 빌드)
+            connection.meta = await run_in_thread(get_dataset_meta, connection.meta.dataset_id)
         zoom = request.zoom if request.zoom is not None else _auto_zoom(connection, view, request)
         plan = await run_in_thread(plan_frame, connection.meta, spec, view, zoom, request.dpr)
         await _remember_viewport(connection, request, plan, zoom)
@@ -259,6 +263,11 @@ async def _stream_frame(connection: Connection, request: ViewportRequest) -> Non
                                             exact=exact, elapsed_ms=elapsed_ms))  # fmt: skip
     except asyncio.CancelledError:
         raise  # 새 viewport가 이 프레임을 대체했다
+    except PyramidBuildingError as error:
+        # 클라이언트가 잠시 뒤 같은 viewport를 다시 보낸다
+        await connection.send_json(
+            ErrorMessage(req_id=request.req_id, code=error.code, message=error.message)
+        )
     except Exception as error:
         logger.exception("프레임 렌더 실패")
         await connection.send_json(

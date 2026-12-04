@@ -11,6 +11,7 @@
 
 const HEADER_BYTES = 13;  // [magic u8][ver u8][req_id u32][zoom u8][index u32][dpr u8][fmt u8]
 const BITMAP_CACHE_LIMIT = 256;
+const PYRAMID_RETRY_MS = 3000;  // 피라미드를 만드는 중(PYRAMID_BUILDING)이면 이만큼 뒤 다시 요청
 
 export class WebChart {
   /**
@@ -139,6 +140,15 @@ export class WebChart {
         return;
       }
       case "error":
+        if (message.code === "PYRAMID_BUILDING") {
+          // 큰 데이터셋의 피라미드를 만드는 중이다. 같은 화면을 잠시 뒤 다시 요청한다.
+          this.onNotice?.(message);
+          if (message.req_id === this.frameReqId) {
+            clearTimeout(this.retryTimer);
+            this.retryTimer = setTimeout(() => this.#requestViewport(), PYRAMID_RETRY_MS);
+          }
+          return;
+        }
         console.warn("webchart:", message.code, message.message);
         return;
     }
@@ -334,6 +344,7 @@ export class WebChart {
   }
 
   close() {
+    clearTimeout(this.retryTimer);
     this.socket.onclose = null;
     this.socket.close();
   }

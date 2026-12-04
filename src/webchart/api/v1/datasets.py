@@ -73,6 +73,19 @@ async def _process_upload(temp_path: Path, dataset_id: str) -> None:
     except Exception as e:
         logger.error(f"Failed to process dataset {dataset_id}: {e}")
         write_error_meta(dataset_id, str(e))
+        return
+    _schedule_auto_pyramid(dataset_id)
+
+
+def _schedule_auto_pyramid(dataset_id: str) -> None:
+    """큰 데이터셋이면 정렬 컬럼의 피라미드를 백그라운드에서 만든다 (pyramid_jobs)."""
+    from webchart.application.pyramid_jobs import schedule_auto_pyramid
+
+    try:
+        if schedule_auto_pyramid(dataset_id):
+            logger.info(f"Automatic pyramid build scheduled for {dataset_id}")
+    except Exception as e:
+        logger.warning(f"Failed to schedule automatic pyramid for {dataset_id}: {e}")
 
 
 @router.post("/connect", response_model=DatasetCreateResponse, status_code=202)
@@ -102,6 +115,8 @@ async def connect_remote(
         except Exception as e:
             logger.error(f"Failed to ingest remote dataset {dataset_id}: {e}")
             write_error_meta(dataset_id, str(e))
+            return
+        _schedule_auto_pyramid(dataset_id)
 
     background_tasks.add_task(_ingest)
 
@@ -168,31 +183,23 @@ async def preview_dataset(
     response_model=PyramidBuildResponse,
     status_code=202,
 )
-async def build_pyramid_endpoint(
-    dataset_id: str,
-    req: PyramidBuildRequest,
-    background_tasks: BackgroundTasks,
-):
+async def build_pyramid_endpoint(dataset_id: str, req: PyramidBuildRequest):
     """x 컬럼 하나에 대한 다중 해상도 집계 피라미드를 백그라운드에서 만든다.
 
     완료 여부는 GET /{dataset_id}/pyramids로 확인한다. 피라미드가 있으면 줌아웃 화면을
-    원본 전체를 읽지 않고 미리 집계한 레벨에서 정확하게 그린다.
+    원본 전체를 읽지 않고 미리 집계한 레벨에서 정확하게 그린다. 행이
+    `pyramid_auto_min_rows` 이상인 데이터셋은 인제스트 뒤 정렬 컬럼의 피라미드를 자동으로
+    만들므로, 다른 x 컬럼이나 일부 컬럼만 담은 피라미드가 필요할 때 부른다.
+    같은 x 컬럼의 빌드가 이미 도는 중이면 새로 걸지 않는다.
     """
-    from webchart.application.pyramids import build_pyramid
+    from webchart.application.pyramid_jobs import schedule_pyramid_build
 
     try:
         access.get_dataset_meta(dataset_id)  # 없으면 404
     except WebchartError as e:
         raise webchart_error_to_http(e)
 
-    async def _build() -> None:
-        try:
-            await run_in_thread(build_pyramid, dataset_id, req.x_column, req.columns)
-            logger.info(f"Pyramid built for {dataset_id}/{req.x_column}")
-        except Exception as e:
-            logger.error(f"Pyramid build failed for {dataset_id}/{req.x_column}: {e}")
-
-    background_tasks.add_task(_build)
+    schedule_pyramid_build(dataset_id, req.x_column, req.columns)
 
     return PyramidBuildResponse(
         dataset_id=dataset_id,

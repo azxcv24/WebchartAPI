@@ -25,18 +25,42 @@ from webchart.services.data.access import (
 logger = logging.getLogger("webchart.application.pyramids")
 
 
-def build_pyramid(dataset_id: str, x_column: str, columns: list[str] | None = None) -> PyramidInfo:
+def build_pyramid(
+    dataset_id: str,
+    x_column: str,
+    columns: list[str] | None = None,
+    *,
+    skip_if_fresh: bool = False,
+) -> PyramidInfo:
     """x 컬럼 하나에 대한 피라미드를 만들고 meta.json에 기록한다.
 
     Args:
         dataset_id: 데이터셋 ID
         x_column: 수치 또는 시간 컬럼
         columns: 집계할 y 컬럼. None이면 x를 뺀 모든 수치 컬럼
+        skip_if_fresh: 지금 원본과 맞고 columns를 모두 담은 피라미드가 있으면 만들지 않고
+            그것을 돌려준다 (자동 빌드가 워커 여럿에서 겹쳐 걸릴 때)
 
     빌드하는 동안 행 추가를 막는다 (빌드가 읽는 원본과 피라미드가 어긋나지 않게).
     """
     with exclusive_update(dataset_id):
+        if skip_if_fresh:
+            existing = _fresh_pyramid(get_dataset_meta(dataset_id), x_column, columns)
+            if existing is not None:
+                return existing
         return _build_locked(dataset_id, x_column, columns)
+
+
+def _fresh_pyramid(
+    meta: DatasetMeta, x_column: str, columns: list[str] | None
+) -> PyramidInfo | None:
+    info = meta.pyramids.get(x_column)
+    if info is None or info.version != PYRAMID_FORMAT_VERSION:
+        return None
+    if info.data_version != meta.data_version:
+        return None
+    numeric = [c.name for c in meta.columns if c.kind is ColumnKind.NUMERIC and c.name != x_column]
+    return info if set(columns or numeric) <= set(info.columns) else None
 
 
 def _build_locked(dataset_id: str, x_column: str, columns: list[str] | None) -> PyramidInfo:

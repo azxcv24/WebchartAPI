@@ -64,6 +64,22 @@ class ConnectorError(WebchartError):
         super().__init__(message, "CONNECTOR_ERROR")
 
 
+class PyramidBuildingError(WebchartError):
+    """피라미드를 만드는 중이라 지금은 그리지 않는다 (원본을 예산 넘게 읽어야 해서 너무 느리다).
+
+    클라이언트는 `retry_after_s` 뒤에 다시 요청한다 (HTTP는 Retry-After 헤더).
+    """
+
+    retry_after_s = 5
+
+    def __init__(self, dataset_id: str, x_column: str):
+        super().__init__(
+            f"데이터셋 '{dataset_id}'의 '{x_column}' 피라미드를 만드는 중이다. "
+            "잠시 뒤 다시 요청한다",
+            "PYRAMID_BUILDING",
+        )
+
+
 def webchart_error_to_http(err: WebchartError) -> HTTPException:
     """WebchartError를 HTTPException으로 바꾼다. 매핑에 없는 code는 500이다."""
     status_map = {
@@ -76,8 +92,13 @@ def webchart_error_to_http(err: WebchartError) -> HTTPException:
         "QUERY_TOO_LARGE": status.HTTP_413_CONTENT_TOO_LARGE,
         "DATASET_PROCESSING_ERROR": status.HTTP_422_UNPROCESSABLE_CONTENT,
         "CONNECTOR_ERROR": status.HTTP_502_BAD_GATEWAY,
+        "PYRAMID_BUILDING": status.HTTP_503_SERVICE_UNAVAILABLE,
     }
+    headers = None
+    if isinstance(err, PyramidBuildingError):
+        headers = {"Retry-After": str(err.retry_after_s)}
     return HTTPException(
         status_code=status_map.get(err.code, status.HTTP_500_INTERNAL_SERVER_ERROR),
         detail={"code": err.code, "message": err.message},
+        headers=headers,
     )
