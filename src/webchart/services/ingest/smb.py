@@ -64,9 +64,21 @@ class SmbIngestBackend:
             open_kwargs["port"] = int(spec.options["port"])
 
         def _download() -> None:
+            # 연결·세션은 이 요청 전용 캐시에 두고 끝나면 닫는다. smbclient의 기본 전역 캐시는
+            # 같은 서버에 사용자 이름이 같으면(이름이 없으면 아무 세션이나) 앞 요청이 인증한
+            # 세션을 비밀번호 확인 없이 다시 써서, 다른 요청이 틀린 비밀번호로도 읽게 된다.
+            connection_cache: dict = {}
             try:
+                # 읽기 공유(share_access="r")로 연다. 기본값은 독점 열기라 다른 클라이언트가
+                # 열어 둔 파일이나 같은 파일을 동시에 가져오는 요청이 공유 위반으로 실패한다.
                 with (
-                    smbclient.open_file(unc, mode="rb", **open_kwargs) as src,
+                    smbclient.open_file(
+                        unc,
+                        mode="rb",
+                        share_access="r",
+                        connection_cache=connection_cache,
+                        **open_kwargs,
+                    ) as src,
                     CappedDownload(temp_path, suffix) as out,
                 ):
                     out.copy_from(src)
@@ -76,6 +88,10 @@ class SmbIngestBackend:
             except Exception as e:
                 temp_path.unlink(missing_ok=True)
                 raise ConnectorError(f"SMB download failed for {spec.uri}: {e}") from e
+            finally:
+                smbclient.reset_connection_cache(
+                    fail_on_error=False, connection_cache=connection_cache
+                )
 
         await run_in_thread(_download)
         return await run_in_thread(convert_to_parquet, temp_path, dataset_id)

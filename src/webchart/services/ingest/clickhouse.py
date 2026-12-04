@@ -52,7 +52,7 @@ class ClickHouseIngestBackend:
         raise ConnectorError("ClickHouse connector requires either options.query or options.table")
 
     async def ingest_to_parquet(self, spec: RemoteSourceSpec, dest: Path) -> DatasetMeta:
-        cc = require_lib("clickhouse_connect", "clickhouse")
+        cc = require_lib("clickhouse_connect", "connectors")
 
         dataset_id = dest.name
         sql, name = self._resolve_query(spec)
