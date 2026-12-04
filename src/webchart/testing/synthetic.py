@@ -10,7 +10,7 @@
 청크 단위로도 생성할 수 있다 (`iter_chunks`).
 """
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 
 import numpy as np
@@ -85,15 +85,28 @@ def gap_starts(spec: SyntheticSpec) -> dict[str, np.ndarray]:
     }
 
 
-def iter_chunks(spec: SyntheticSpec, chunk_rows: int = 1_000_000) -> Iterator[pd.DataFrame]:
-    """`chunk_rows`행씩 DataFrame을 만든다. 이어 붙이면 `generate(spec)`과 같다."""
+def iter_chunks(
+    spec: SyntheticSpec, chunk_rows: int = 1_000_000, order: Sequence[int] | None = None
+) -> Iterator[pd.DataFrame]:
+    """`chunk_rows`행씩 DataFrame을 만든다. 이어 붙이면 `generate(spec)`과 같다.
+
+    order를 주면 청크를 그 번호 순서로 낸다 (정렬되지 않은 원본 흉내). 불규칙 간격 x는
+    앞 청크의 x를 이어받으므로 순서를 바꿀 수 없다.
+    """
     if chunk_rows <= 0:
         raise ValueError(f"chunk_rows는 양수여야 한다: {chunk_rows}")
+    starts = list(range(0, spec.rows, chunk_rows))
+    if order is not None:
+        if spec.irregular_x:
+            raise ValueError("불규칙 간격 x는 청크 순서를 바꿀 수 없다")
+        if sorted(order) != list(range(len(starts))):
+            raise ValueError(f"order는 청크 번호 0..{len(starts) - 1}의 순열이어야 한다")
     spikes = spike_positions(spec)
     gaps = gap_starts(spec)
     x_offset = 0.0  # 불규칙 간격에서 다음 청크가 이어받을 x 시작값
 
-    for chunk_index, row_start in enumerate(range(0, spec.rows, chunk_rows)):
+    for chunk_index in order if order is not None else range(len(starts)):
+        row_start = starts[chunk_index]
         row_end = min(row_start + chunk_rows, spec.rows)
         rng = np.random.default_rng([spec.seed, 2, chunk_index])
         row_numbers = np.arange(row_start, row_end, dtype=np.int64)
