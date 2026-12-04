@@ -153,8 +153,12 @@ def _next_view(rng: random.Random, domain, start: float, end: float, target: flo
     return center - width / 2, center + width / 2, target
 
 
-def process_tree_rss_mb(pid: int) -> float:
-    """pid와 모든 자손 프로세스의 RSS 합 (MB, 리눅스 /proc)."""
+def process_tree_rss_mb(pid: int) -> tuple[float, float]:
+    """pid와 모든 자손 프로세스의 (RSS, 익명 RSS) 합 (MB, 리눅스 /proc).
+
+    RSS에는 mmap으로 연 Parquet·피라미드 파일 페이지가 들어가 데이터를 읽을수록 커진다
+    (커널이 언제든 회수할 수 있다). 메모리 누수는 익명 RSS(힙)로 본다.
+    """
     children: dict[int, list[int]] = {}
     for entry in Path("/proc").iterdir():
         if not entry.name.isdigit():
@@ -164,23 +168,26 @@ def process_tree_rss_mb(pid: int) -> float:
         except OSError:
             continue
         children.setdefault(int(fields[1]), []).append(int(entry.name))
-    total_kb, stack = 0, [pid]
+    total_kb = anon_kb = 0
+    stack = [pid]
     while stack:
         current = stack.pop()
         try:
             for line in Path(f"/proc/{current}/status").read_text().splitlines():
                 if line.startswith("VmRSS:"):
                     total_kb += int(line.split()[1])
+                elif line.startswith("RssAnon:"):
+                    anon_kb += int(line.split()[1])
         except OSError:
             continue
         stack.extend(children.get(current, []))
-    return total_kb / 1024
+    return total_kb / 1024, anon_kb / 1024
 
 
-async def sample_memory(pid: int, samples: list[tuple[float, float]], stop: float) -> None:
+async def sample_memory(pid: int, samples: list[tuple[float, float, float]], stop: float) -> None:
     started = time.monotonic()
     while time.monotonic() < stop:
-        samples.append((time.monotonic() - started, process_tree_rss_mb(pid)))
+        samples.append((time.monotonic() - started, *process_tree_rss_mb(pid)))
         await asyncio.sleep(1.0)
 
 
@@ -199,7 +206,7 @@ async def main_async(args: argparse.Namespace) -> None:
                           if c["kind"] == "numeric" and c["name"] != args.x_column]  # fmt: skip
 
     stats = Stats()
-    memory: list[tuple[float, float]] = []
+    memory: list[tuple[float, float, float]] = []
     started = time.monotonic()
     stop = started + args.duration
     tasks = [run_client(i, args, domain, stats, stop) for i in range(args.clients)]
@@ -230,9 +237,10 @@ def print_report(args, meta, stats: Stats, memory, elapsed: float) -> None:
     print(f"| exact가 아닌 프레임 | {stats.inexact_frames} |")
     print(f"| 오류 | {dict(stats.errors) or '없음'} |")
     if memory:
-        values = [rss for _, rss in memory]
-        print(f"| 서버 RSS 시작 / 최대 / 끝 | {values[0]:,.0f} / {max(values):,.0f} / "
-              f"{values[-1]:,.0f} MB |")  # fmt: skip
+        for label, column in (("RSS", 1), ("익명 RSS(힙)", 2)):
+            values = [sample[column] for sample in memory]
+            print(f"| 서버 {label} 시작 / 최대 / 끝 | {values[0]:,.0f} / {max(values):,.0f} / "
+                  f"{values[-1]:,.0f} MB |")  # fmt: skip
 
 
 def main() -> None:
