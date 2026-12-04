@@ -301,6 +301,20 @@ ruff check src/ tests/ scripts/ && mypy --strict src/webchart/domain
 - `domain/`은 numpy만 쓰고 `mypy --strict`를 통과해야 한다.
 - README 이미지는 [`scripts/readme/make_assets.py`](scripts/readme/make_assets.py)가 합성 데이터로 실제 서버를 돌려 만든다. 렌더가 바뀌면 다시 만든다.
 
+### 커넥터 통합 테스트
+
+원격 커넥터(HTTP·S3·FTP·SFTP·SMB·ClickHouse)를 Docker로 띄운 실제 서버에 붙여 본다. 평소 `pytest tests/`에서는 건너뛴다.
+
+```bash
+pip install -e ".[dev,connectors]"
+docker compose -f docker-compose.integration.yml up -d --wait   # 127.0.0.1의 29xxx 포트를 쓴다
+WEBCHART_INTEGRATION=1 pytest tests/integration -q
+docker compose -f docker-compose.integration.yml down -v
+```
+
+- 서버가 루프백에 있어 테스트는 SSRF 가드를 끄고 돌린다. 가드를 켠 채 검사한 IP로만 접속하는지(Host 헤더, TLS SNI, SSH 호스트 키)는 `test_egress_pinning.py`가 따로 본다.
+- 커넥터를 고치면 이 테스트를 돌린다. CI에서는 `integration` 작업이 돌린다.
+
 ---
 
 ## 라이선스

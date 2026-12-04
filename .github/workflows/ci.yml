@@ -31,3 +31,27 @@ jobs:
         run: mypy --strict src/webchart/domain
       - name: Tests (including distortion oracles)
         run: pytest tests -q --timeout 300
+
+  integration:
+    # 원격 커넥터를 Docker로 띄운 실제 서버(docker-compose.integration.yml)에 붙여 본다
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install (with optional connector drivers)
+        run: pip install -e ".[dev,connectors]"
+      - name: Start servers
+        run: docker compose -f docker-compose.integration.yml up -d --wait
+      - name: Integration tests
+        env:
+          WEBCHART_INTEGRATION: "1"
+        run: pytest tests/integration -q --timeout 300
+      - name: Server logs
+        if: failure()
+        run: docker compose -f docker-compose.integration.yml logs --no-color
+      - name: Stop servers
+        if: always()
+        run: docker compose -f docker-compose.integration.yml down -v

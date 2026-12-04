@@ -1,0 +1,15 @@
+# crazymax/samba 설정: 사용자 test/test 하나와 읽기 전용 공유 data 하나 (게스트 거부).
+auth:
+  - user: test
+    group: test
+    uid: 1000
+    gid: 1000
+    password: test
+
+share:
+  - name: data
+    path: /samba/data
+    browsable: yes
+    readonly: yes
+    guestok: no
+    validusers: test

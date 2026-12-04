@@ -1,0 +1,110 @@
+# 원격 인제스트 커넥터 통합 테스트용 실제 서버 (tests/integration). 개발·CI 전용이다.
+#
+#   docker compose -f docker-compose.integration.yml up -d --wait
+#   WEBCHART_INTEGRATION=1 pytest tests/integration -q
+#   docker compose -f docker-compose.integration.yml down -v
+#
+# - 자격 증명은 모두 테스트용이고, 포트는 127.0.0.1에만 연다 (29xxx대).
+# - 고정 데이터는 tests/integration/fixtures를 읽기 전용으로 붙인다. S3·ClickHouse는
+#   테스트가 시작할 때 직접 넣는다.
+# - TLS 테스트용 이름 webchart-it.invalid의 인증서는 Caddy 내부 CA가 만든다. 테스트는
+#   http://127.0.0.1:29080/ca/root.crt에서 루트 인증서를 받아 신뢰한다.
+# - 버전 태그가 없는 이미지(FTP, SFTP)는 digest로 고정한다.
+name: webchart-integration
+
+services:
+  minio:
+    image: pgsty/minio:RELEASE.2026-08-04T00-00-00Z  # MinIO 공식 이미지 배포 중단 후의 커뮤니티 빌드
+    command: ["server", "/data"]
+    environment:
+      MINIO_ROOT_USER: webchart
+      MINIO_ROOT_PASSWORD: webchart-secret
+    ports:
+      - "127.0.0.1:29000:9000"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9000/minio/health/live"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  ftp:
+    image: delfer/alpine-ftp-server:latest@sha256:b27013e7436cea343826ba7edb77aa3a8b2d22df14e366b82d10a3b0b5ecc880
+    environment:
+      USERS: "test|test|/home/test"
+      # 패시브 포트는 컨테이너 안팎을 같은 번호로 연다 (커넥터는 PASV 주소 대신 접속한 서버로 연결)
+      MIN_PORT: "29100"
+      MAX_PORT: "29104"
+      CONF_CHROOT_LOCAL_USER: "YES"
+      CONF_ALLOW_WRITEABLE_CHROOT: "YES"
+    ports:
+      - "127.0.0.1:29021:21"
+      - "127.0.0.1:29100-29104:29100-29104"
+    volumes:
+      - ./tests/integration/fixtures:/home/test/data:ro
+    healthcheck:
+      test: ["CMD-SHELL", "netstat -ltn | grep -q ':21 '"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  sftp:
+    image: atmoz/sftp:alpine@sha256:c5fb9e4beb8b7054a4c0b65c5e11df47cc20da95ad6002e88aecff62bab06372
+    command: ["test:test:1001"]
+    ports:
+      - "127.0.0.1:29022:22"
+    volumes:
+      - ./tests/integration/fixtures:/home/test/data:ro
+      - ./tests/integration/servers/sftp-ssh-dir.sh:/etc/sftp.d/ssh-dir.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "netstat -ltn | grep -q ':22 '"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  samba:
+    image: crazymax/samba:4.23.8
+    ports:
+      - "127.0.0.1:29445:445"
+    volumes:
+      - ./tests/integration/servers/samba.yml:/data/config.yml:ro
+      - ./tests/integration/fixtures:/samba/data:ro
+    healthcheck:
+      test: ["CMD", "sh", "/usr/local/bin/healthcheck"]
+      interval: 2s
+      timeout: 10s
+      retries: 30
+
+  clickhouse:
+    image: clickhouse/clickhouse-server:26.3.58.5
+    environment:
+      CLICKHOUSE_USER: test
+      CLICKHOUSE_PASSWORD: test
+      CLICKHOUSE_DB: webchart
+    ulimits:
+      nofile:
+        soft: 262144
+        hard: 262144
+    ports:
+      - "127.0.0.1:29123:8123"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8123/ping"]
+      interval: 2s
+      timeout: 5s
+      retries: 60
+
+  # 정적 파일(HTTP 29080, HTTPS 29443)과 ClickHouse TLS 앞단(29843). 설정은 servers/caddy.json
+  http:
+    image: caddy:2.11.9-alpine
+    command: ["caddy", "run", "--config", "/etc/caddy/caddy.json"]
+    ports:
+      - "127.0.0.1:29080:80"
+      - "127.0.0.1:29443:443"
+      - "127.0.0.1:29843:8443"
+    volumes:
+      - ./tests/integration/servers/caddy.json:/etc/caddy/caddy.json:ro
+      - ./tests/integration/fixtures:/srv:ro
+    healthcheck:
+      test: ["CMD", "wget", "-qO", "/dev/null", "http://127.0.0.1/ca/root.crt"]
+      interval: 2s
+      timeout: 5s
+      retries: 30

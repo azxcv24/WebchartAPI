@@ -1,0 +1,122 @@
+{
+  "admin": {"disabled": true},
+  "logging": {"logs": {"default": {"level": "WARN"}}},
+  "apps": {
+    "http": {
+      "servers": {
+        "plain": {
+          "listen": [":80"],
+          "automatic_https": {"disable": true},
+          "routes": [
+            {
+              "match": [{"path": ["/ca/root.crt"]}],
+              "handle": [
+                {"handler": "rewrite", "uri": "/root.crt"},
+                {"handler": "file_server", "root": "/data/caddy/pki/authorities/local"}
+              ],
+              "terminal": true
+            },
+            {
+              "match": [{"path": ["/basic/*"]}],
+              "handle": [
+                {
+                  "handler": "authentication",
+                  "providers": {
+                    "http_basic": {
+                      "accounts": [
+                        {
+                          "username": "test",
+                          "password": "$2a$14$WxOVA8BjeSD6YHV5mONCROQ3Ek0Cr1Sc9kgKkl0oqb71qQ5KTRbMa"
+                        }
+                      ],
+                      "hash": {"algorithm": "bcrypt"}
+                    }
+                  }
+                },
+                {"handler": "rewrite", "strip_path_prefix": "/basic"},
+                {"handler": "file_server", "root": "/srv"}
+              ],
+              "terminal": true
+            },
+            {
+              "match": [
+                {"path": ["/bearer/*"], "header": {"Authorization": ["Bearer test-token"]}}
+              ],
+              "handle": [
+                {"handler": "rewrite", "strip_path_prefix": "/bearer"},
+                {"handler": "file_server", "root": "/srv"}
+              ],
+              "terminal": true
+            },
+            {
+              "match": [{"path": ["/bearer/*"]}],
+              "handle": [{"handler": "static_response", "status_code": 401}],
+              "terminal": true
+            },
+            {
+              "match": [{"path": ["/redirect/*"]}],
+              "handle": [
+                {
+                  "handler": "static_response",
+                  "status_code": 302,
+                  "headers": {"Location": ["/{http.request.uri.path.1}"]}
+                }
+              ],
+              "terminal": true
+            },
+            {
+              "match": [{"host": ["webchart-it.invalid"], "path": ["/vhost/*"]}],
+              "handle": [
+                {"handler": "rewrite", "strip_path_prefix": "/vhost"},
+                {"handler": "file_server", "root": "/srv"}
+              ],
+              "terminal": true
+            },
+            {
+              "match": [{"path": ["/vhost/*"]}],
+              "handle": [{"handler": "static_response", "status_code": 421}],
+              "terminal": true
+            },
+            {
+              "handle": [{"handler": "file_server", "root": "/srv"}]
+            }
+          ]
+        },
+        "https": {
+          "listen": [":443"],
+          "automatic_https": {"disable": true},
+          "tls_connection_policies": [{"match": {"sni": ["webchart-it.invalid"]}}],
+          "routes": [
+            {
+              "match": [{"host": ["webchart-it.invalid"]}],
+              "handle": [{"handler": "file_server", "root": "/srv"}],
+              "terminal": true
+            },
+            {
+              "handle": [{"handler": "static_response", "status_code": 421}]
+            }
+          ]
+        },
+        "clickhouse_tls": {
+          "listen": [":8443"],
+          "automatic_https": {"disable": true},
+          "tls_connection_policies": [{"match": {"sni": ["webchart-it.invalid"]}}],
+          "routes": [
+            {
+              "handle": [
+                {"handler": "reverse_proxy", "upstreams": [{"dial": "clickhouse:8123"}]}
+              ]
+            }
+          ]
+        }
+      }
+    },
+    "tls": {
+      "certificates": {"automate": ["webchart-it.invalid"]},
+      "automation": {
+        "policies": [{"subjects": ["webchart-it.invalid"], "issuers": [{"module": "internal"}]}]
+      }
+    },
+    "pki": {"certificate_authorities": {"local": {"install_trust": false}}}
+  }
+}

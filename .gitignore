@@ -31,6 +31,7 @@ env/
 *.csv
 *.xlsx
 !tests/fixtures/
+!tests/integration/fixtures/**
 
 # OS
 .DS_Store
