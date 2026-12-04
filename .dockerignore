@@ -1,0 +1,7 @@
+# 빌드에는 pyproject.toml, README.md, LICENSE, src/만 쓴다
+*
+!pyproject.toml
+!README.md
+!LICENSE
+!src/
+**/__pycache__

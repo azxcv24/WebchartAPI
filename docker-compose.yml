@@ -14,9 +14,8 @@ services:
     restart: unless-stopped
 
   redis:
+    # 인증이 없으므로 호스트에 포트를 열지 않는다 (api 컨테이너만 내부 네트워크로 쓴다)
     image: redis:7-alpine
-    ports:
-      - "6379:6379"
     volumes:
       - redis-data:/data
     restart: unless-stopped

@@ -7,9 +7,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     gcc \
     && rm -rf /var/lib/apt/lists/*
 
-COPY pyproject.toml .
+# 원격 커넥터 드라이버(S3, FTP, SFTP, SMB, ClickHouse)까지 넣는다. 빼려면 --build-arg EXTRAS=
+ARG EXTRAS=connectors
+
+COPY pyproject.toml README.md LICENSE ./
 COPY src/ src/
-RUN pip install --no-cache-dir --prefix=/install .
+RUN pip install --no-cache-dir --prefix=/install ".${EXTRAS:+[$EXTRAS]}"
 
 # --- Runtime stage ----------------------------------------------------------
 FROM python:3.11-slim
