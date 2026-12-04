@@ -119,3 +119,20 @@ def test_date_only_column_becomes_time_axis():
     assert day.min_numeric == pd.Timestamp("2026-01-01").value
     rows = store.read_range("day", None, ["y"])
     assert len(rows.x) == 10
+
+
+def test_parquet_footer_is_read_once_per_file(monkeypatch):
+    """로우그룹을 여러 번 읽어도 파일마다 footer는 한 번만 파싱한다."""
+    import pyarrow.parquet as pq
+
+    frame = pd.DataFrame({"x": np.arange(20_000.0), "y": np.arange(20_000.0)})
+    _, store = _ingest(frame, "footers")
+    calls = []
+    original = pq.read_metadata
+    monkeypatch.setattr(pq, "read_metadata", lambda *a, **k: calls.append(a) or original(*a, **k))
+
+    for _ in range(3):
+        list(store.read_groups("x", ["y"], np.arange(len(store.zone_map("x")))))
+        store.read_range("x", XRange(100.0, 5_000.0), ["y"])
+
+    assert len(calls) == len(store.files)

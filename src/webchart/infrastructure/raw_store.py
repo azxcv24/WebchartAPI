@@ -110,6 +110,9 @@ class RawStore:
     def __init__(self, data_dir: Path) -> None:
         self._files = data_files(data_dir)
         self._zone_maps: dict[str, ZoneMap] = {}
+        # 파일별 Parquet footer. 로우그룹을 읽을 때마다 footer를 다시 파싱하지 않는다
+        # (로우그룹이 수백 개인 파일은 footer 파싱이 범위 읽기 시간의 20%를 넘었다).
+        self._footers: dict[int, pq.FileMetaData] = {}
         self._lock = threading.Lock()
 
     @property
@@ -232,8 +235,8 @@ class RawStore:
 
     def iter_row_groups(self, columns: list[str]) -> Iterator[pa.Table]:
         """모든 로우그룹을 저장 순서대로 하나씩 읽는다 (피라미드 빌드용, 메모리 = 로우그룹 1개)."""
-        for path in self._files:
-            parquet = pq.ParquetFile(path, memory_map=True)
+        for file_index in range(len(self._files)):
+            parquet = self._parquet(file_index)
             for group in range(parquet.metadata.num_row_groups):
                 yield parquet.read_row_group(group, columns=columns)
 
@@ -254,11 +257,22 @@ class RawStore:
         if exact > max_rows:
             raise QueryTooLargeError(exact, max_rows)
 
+    def _parquet(self, file_index: int) -> pq.ParquetFile:
+        """file_index번 파일을 연다. footer는 한 번만 읽어 둔다."""
+        with self._lock:
+            footer = self._footers.get(file_index)
+        path = self._files[file_index]
+        if footer is None:
+            footer = pq.read_metadata(path)
+            with self._lock:
+                self._footers[file_index] = footer
+        return pq.ParquetFile(path, memory_map=True, metadata=footer)
+
     def _read_groups(self, zone_map: ZoneMap, groups: IntArray, columns: list[str]) -> pa.Table:
         pieces: list[pa.Table] = []
         for file_index in np.unique(zone_map.file_index[groups]):
             in_file = groups[zone_map.file_index[groups] == file_index]
-            parquet = pq.ParquetFile(self._files[file_index], memory_map=True)
+            parquet = self._parquet(int(file_index))
             pieces.append(
                 parquet.read_row_groups(
                     [int(g) for g in zone_map.group_index[in_file]], columns=columns
