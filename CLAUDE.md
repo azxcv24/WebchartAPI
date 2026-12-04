@@ -31,9 +31,10 @@ src/webchart/
 ├── infrastructure/         # raw_store(정렬 Parquet + zone map), pyramid_store(.npy mmap)
 ├── application/            # 유스케이스: windows(경로 선택), view_regroup(정적 재묶기), tiles,
 │                           #   static_chart, layers(레지스트리),
-│                           #   y_ranges, density, interaction, pyramids, append, live, axes, chart_registry
+│                           #   y_ranges, density, interaction, pyramids, pyramid_jobs(자동 빌드),
+│                           #   append, live, axes, chart_registry
 ├── services/
-│   ├── ingest/             # 커넥터, sorted_layout(x 정렬 저장), time_columns
+│   ├── ingest/             # 커넥터, sorted_layout(x 정렬 저장·바깥 정렬), time_columns
 │   ├── data/               # access(메타·read_window), x_domain(정규 좌표), downsample(이전 호환 근사)
 │   ├── render/             # matplotlib_renderer, painters(레지스트리)
 │   └── session/            # manager, stream(WS v2)
@@ -42,6 +43,8 @@ src/webchart/
 ├── testing/                # 합성 데이터, 래스터 비교 (오라클용)
 └── web/                    # 레퍼런스 뷰어 (webchart.js, viewer.html)
 tests/oracle/               # 무왜곡 오라클 (원본 전체 렌더와 비교)
+tests/integration/          # 커넥터 실서버 테스트 (docker-compose.integration.yml, WEBCHART_INTEGRATION=1)
+scripts/bench/              # bench_pipeline(단계별 시간·메모리), bench_load(WS 동시 사용자)
 ```
 
 ## Key Architecture Concepts
@@ -55,6 +58,13 @@ LTTB 등은 `downsample_algorithm`으로 고를 때만 쓰는 근사다(exact=fa
 plan(application/windows.py: 피라미드 | 원본 | 피라미드 재묶기) → fetch → project(application/layers.py
 레지스트리) → paint(services/render/painters.py 레지스트리, 그리기 프로세스 풀) → L1/L2 캐시.
 타일과 정적 렌더가 같은 경로다. 응답에 exact/source를 붙인다.
+x범위를 지정하지 않은 정적 렌더는 자동 범위를 피라미드 최상세 경계에 1px 미만으로 맞춰(snap_auto_view)
+원본 없이 정확하다.
+
+### 피라미드 자동 빌드
+행이 `pyramid_auto_min_rows`(500만) 이상이면 인제스트 뒤 정렬 컬럼 피라미드를 백그라운드로 만든다
+(application/pyramid_jobs.py). 피라미드 없이 원본을 예산 넘게 읽어야 하는 요청은 `PyramidBuildingError`
+(503 + Retry-After, WS error `PYRAMID_BUILDING`)로 돌려보낸다. 빌드가 실패한 데이터 버전은 막지 않는다.
 
 ### y범위
 한 프레임의 모든 타일은 축(y, y2)별 y범위 하나를 공유한다(캐시 키 포함). 정책: global / viewport / fixed.
