@@ -55,14 +55,26 @@ def measure(name: str, action: Callable[[], Any], describe: Callable[[Any], str]
     return StepResult(name, time.perf_counter() - started, peak_rss_mb(), note)
 
 
-def write_source(path: Path, rows: int, series: int, chunk_rows: int) -> int:
-    """합성 데이터를 청크 단위로 Parquet에 쓴다 (메모리 사용을 청크 크기로 묶는다)."""
+def write_source(path: Path, rows: int, series: int, chunk_rows: int, order: str) -> int:
+    """합성 데이터를 청크 단위로 Parquet에 쓴다 (메모리 사용을 청크 크기로 묶는다).
+
+    order: "sorted"(x 오름차순), "blocks"(청크 순서를 섞는다, 청크 안은 정렬),
+    "shuffled"(청크 순서도, 청크 안의 행 순서도 섞는다). 정렬되지 않으면 인제스트가 정렬한다.
+    """
+    import numpy as np
+
     from webchart.testing.synthetic import SyntheticSpec, iter_chunks
 
     spec = SyntheticSpec(rows=rows, series=series, spikes_per_series=100, seed=0)
+    rng = np.random.default_rng(1)
+    chunk_order = None
+    if order != "sorted":
+        chunk_order = [int(i) for i in rng.permutation(-(-rows // chunk_rows))]
     writer: pq.ParquetWriter | None = None
     try:
-        for chunk in iter_chunks(spec, chunk_rows):
+        for chunk in iter_chunks(spec, chunk_rows, order=chunk_order):
+            if order == "shuffled":
+                chunk = chunk.iloc[rng.permutation(len(chunk))]
             table = pa.Table.from_pandas(chunk, preserve_index=False)
             if writer is None:
                 writer = pq.ParquetWriter(path, table.schema)
@@ -73,7 +85,7 @@ def write_source(path: Path, rows: int, series: int, chunk_rows: int) -> int:
     return path.stat().st_size
 
 
-def run(rows: int, series: int, chunk_rows: int) -> list[StepResult]:
+def run(rows: int, series: int, chunk_rows: int, order: str) -> list[StepResult]:
     # settings는 import 시점에 환경변수를 읽으므로 경로 설정 후에 import한다
     from webchart.application.pyramids import build_pyramid
     from webchart.application.static_chart import render_static_chart
@@ -111,7 +123,7 @@ def run(rows: int, series: int, chunk_rows: int) -> list[StepResult]:
     results = [
         measure(
             "합성 데이터 쓰기",
-            lambda: write_source(source, rows, series, chunk_rows),
+            lambda: write_source(source, rows, series, chunk_rows, order),
             lambda size: f"{size / 1e6:.0f} MB",
         ),
         measure(
@@ -173,8 +185,8 @@ def _image_note(outcome: tuple[bytes, str]) -> str:
     return f"{len(image) / 1024:.0f} KB, {source}"
 
 
-def print_table(rows: int, series: int, results: list[StepResult]) -> None:
-    print(f"\n### 벤치마크: {rows:,}행 × {series}시리즈\n")
+def print_table(rows: int, series: int, order: str, results: list[StepResult]) -> None:
+    print(f"\n### 벤치마크: {rows:,}행 × {series}시리즈, 원본 순서 {order}\n")
     print("| 단계 | 시간(s) | 최대 RSS(MB) | 비고 |")
     print("|---|---:|---:|---|")
     for result in results:
@@ -188,6 +200,12 @@ def main() -> None:
     parser.add_argument("--rows", type=int, default=1_000_000)
     parser.add_argument("--series", type=int, default=2)
     parser.add_argument("--chunk-rows", type=int, default=1_000_000)
+    parser.add_argument(
+        "--order",
+        choices=["sorted", "blocks", "shuffled"],
+        default="sorted",
+        help="원본 행 순서. sorted가 아니면 인제스트가 바깥 정렬을 한다",
+    )
     parser.add_argument("--work-dir", type=Path, default=None, help="기본값: 임시 디렉터리")
     parser.add_argument("--keep", action="store_true", help="끝난 뒤 작업 디렉터리를 남긴다")
     args = parser.parse_args()
@@ -197,8 +215,8 @@ def main() -> None:
     # 피라미드 없는 원본 경로도 재야 하므로 자동 빌드(와 그동안의 503)를 끈다
     os.environ.setdefault("WEBCHART_PYRAMID_AUTO_MIN_ROWS", "0")
     try:
-        results = run(args.rows, args.series, args.chunk_rows)
-        print_table(args.rows, args.series, results)
+        results = run(args.rows, args.series, args.chunk_rows, args.order)
+        print_table(args.rows, args.series, args.order, results)
     finally:
         if args.keep:
             print(f"\n작업 디렉터리: {work_dir}", file=sys.stderr)
