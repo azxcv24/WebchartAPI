@@ -8,6 +8,7 @@ Server-side chart rendering for hundreds of millions of rows — pixel-identical
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)
 ![FastAPI](https://img.shields.io/badge/FastAPI-async-009688)
+[![Release](https://img.shields.io/github/v/release/azxcv24/WebchartAPI)](https://github.com/azxcv24/WebchartAPI/releases)
 
 ![1억 행 데이터에서 줌·호버·구간 통계](docs/assets/demo.webp)
 
@@ -57,6 +58,10 @@ Python 3.11 이상과 Redis가 필요하다.
 ```bash
 # Docker (API + Redis, 원격 커넥터 포함)
 docker compose up -d
+
+# 또는 공개 이미지 (linux/amd64, arm64). Redis 주소는 WEBCHART_REDIS_URL로 준다
+docker run -d -p 8000:8000 -e WEBCHART_REDIS_URL=redis://<redis-host>:6379/0 \
+    ghcr.io/azxcv24/webchartapi:0.2.0
 
 # 또는 직접
 pip install -e .                    # S3·FTP·SFTP·SMB·ClickHouse 커넥터까지: pip install -e ".[connectors]"
