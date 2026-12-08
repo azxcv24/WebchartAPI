@@ -114,6 +114,8 @@ class RawStore:
         # (로우그룹이 수백 개인 파일은 footer 파싱이 범위 읽기 시간의 20%를 넘었다).
         self._footers: dict[int, pq.FileMetaData] = {}
         self._lock = threading.Lock()
+        # zone map은 컬럼마다 한 번만 만든다. 첫 요청이 몰려도 같은 footer를 여럿이 읽지 않게.
+        self._build_lock = threading.Lock()
 
     @property
     def files(self) -> list[Path]:
@@ -124,9 +126,14 @@ class RawStore:
             cached = self._zone_maps.get(column)
         if cached is not None:
             return cached
-        zone_map = _build_zone_map(self._files, column)
-        with self._lock:
-            self._zone_maps[column] = zone_map
+        with self._build_lock:
+            with self._lock:
+                cached = self._zone_maps.get(column)
+            if cached is not None:
+                return cached  # 기다리는 동안 다른 스레드가 만들었다
+            zone_map = _build_zone_map(self._files, column)
+            with self._lock:
+                self._zone_maps[column] = zone_map
         return zone_map
 
     def estimate_rows(self, x_column: str, x_range: XRange | None) -> int:
@@ -448,8 +455,9 @@ def raw_store_for(data_dir: Path, dataset_id: str, data_version: str) -> RawStor
         if store is not None:
             _stores.move_to_end(key)
             return store
-    store = RawStore(data_dir)
-    with _stores_lock:
+        # 잠금 안에서 만든다 (파일 목록만 읽어 싸다). 동시에 온 요청이 인스턴스를 따로 만들면
+        # zone map·footer 캐시도 따로 생겨 같은 일을 여러 번 한다.
+        store = RawStore(data_dir)
         _stores[key] = store
         while len(_stores) > _MAX_CACHED_STORES:
             _stores.popitem(last=False)

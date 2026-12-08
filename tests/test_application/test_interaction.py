@@ -85,3 +85,64 @@ def test_crosshair_labels_time_in_display_timezone(tmp_data_dir):
 
     point = nearest_points(meta, "t", ["v"], float(times[3].value), 1e9, "Asia/Seoul")[0]
     assert point.label == "2026-01-01T12:00:00+09:00"
+
+
+def _brute_force_nearest(frame: pd.DataFrame, series: str, hover_x: float, width: float):
+    """이전 구현의 정의: 창 [h-w, h+w)과 양쪽 이웃 행 중 y가 유효하고 가장 가까운 행."""
+    ordered = frame.sort_values("x", kind="stable").reset_index(drop=True)
+    x = ordered["x"].to_numpy()
+    inside = np.flatnonzero((x >= hover_x - width) & (x < hover_x + width))
+    before = np.flatnonzero(x < hover_x - width)
+    after = np.flatnonzero(x >= hover_x + width)
+    rows = np.concatenate([before[-1:], inside, after[:1]])
+    y = ordered[series].to_numpy()[rows]
+    valid = np.flatnonzero(~np.isnan(y))
+    if len(valid) == 0:
+        return None
+    nearest = rows[valid[np.argmin(np.abs(x[rows][valid] - hover_x))]]
+    return float(x[nearest]), float(ordered[series].iloc[nearest])
+
+
+def test_crosshair_matches_full_window_search(tmp_data_dir, monkeypatch):
+    """반경을 넓혀 가며 찾아도 창 전체를 읽은 결과와 같다 (같은 x 중복, 긴 결측 구간 포함)."""
+    monkeypatch.setattr(settings, "ingest_row_group_rows", 1_000)
+    rng = np.random.default_rng(3)
+    n = 60_000
+    x = np.round(np.sort(rng.uniform(0, 1_000, n)), 2)  # 같은 x가 여럿
+    a = rng.normal(0, 1, n)
+    b = rng.normal(5, 2, n)
+    b[(x > 400) & (x < 460)] = np.nan  # b만 긴 결측 구간
+    b[rng.random(n) < 0.3] = np.nan
+    frame = pd.DataFrame({"x": x, "a": a, "b": b})
+    meta = _ingest(frame, "hover-equivalence")
+
+    for hover_x in [*rng.uniform(-5, 1_005, 40), 430.0, 0.0, 999.99]:
+        for width in (0.001, 0.5, 40.0, 2_000.0):
+            points = {p.series: p for p in nearest_points(meta, "x", ["a", "b"], hover_x, width)}
+            for series in ("a", "b"):
+                expected = _brute_force_nearest(frame, series, hover_x, width)
+                actual = points.get(series)
+                assert (None if actual is None else (actual.x, actual.y)) == expected
+
+
+def test_crosshair_reads_little_when_zoomed_out(tmp_data_dir, monkeypatch):
+    """줌아웃(창에 원본 대부분)이어도 hover_x 근처만 읽는다."""
+    monkeypatch.setattr(settings, "ingest_row_group_rows", 1_000)
+    n = 200_000
+    frame = pd.DataFrame({"x": np.arange(n, dtype=float), "a": np.ones(n)})
+    meta = _ingest(frame, "hover-wide")
+    from webchart.infrastructure.raw_store import RawStore
+
+    read_rows: list[int] = []
+    original = RawStore.read_range
+
+    def counting(self, *args, **kwargs):
+        rows = original(self, *args, **kwargs)
+        read_rows.append(len(rows.x))
+        return rows
+
+    monkeypatch.setattr(RawStore, "read_range", counting)
+    (point,) = nearest_points(meta, "x", ["a"], 123_456.4, search_width=80_000)
+
+    assert point.x == 123_456.0
+    assert sum(read_rows) < 5_000  # 창(16만 행)이 아니라 반경 안 행만 읽었다

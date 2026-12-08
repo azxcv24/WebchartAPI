@@ -17,7 +17,8 @@ import numpy as np
 from webchart.application.windows import SOURCE_RAW, usable_pyramid
 from webchart.domain.bucket_stats import BucketStats
 from webchart.domain.geometry import BucketGrid, XRange
-from webchart.models.dataset import DatasetMeta
+from webchart.infrastructure.raw_store import RangeRows, ZoneMap
+from webchart.models.dataset import ColumnInfo, DatasetMeta
 from webchart.services.data.access import raw_store
 from webchart.services.data.x_domain import format_x
 
@@ -28,6 +29,11 @@ class CrosshairPoint:
     x: float  # 정규 좌표
     y: float
     label: str  # 사람이 읽는 x (시간축은 표시 시간대의 ISO 문자열)
+
+
+# 호버 검색의 첫 반경 (hover_x 둘레 원본 행 수 기준). 반경 안에서 모든 시리즈의 점을 찾으면
+# 넓히지 않는다. 로우그룹(13만 행)보다 작아 보통 로우그룹 하나만 읽는다.
+HOVER_FIRST_RADIUS_ROWS = 1024
 
 
 def nearest_points(
@@ -42,24 +48,68 @@ def nearest_points(
 
     [hover_x - search_width, hover_x + search_width) 안과 그 양쪽 이웃 행에서 찾는다.
     범위 안에 점이 없어도 이웃 행이 있으므로, 데이터가 있으면 항상 무언가를 찾는다.
+
+    창 전체를 읽지 않는다. 줌아웃한 화면에서는 ±8px 창에 원본이 수천만 행이라 호버 한 번이
+    초 단위였다. 작은 반경부터 두 배씩 넓혀 가며 읽고, 모든 시리즈의 가장 가까운 점이 반경
+    안쪽에 있으면 멈춘다. 반경 안의 행은 모두 읽었으므로 그 점이 창 전체에서도 가장 가깝다
+    (같은 결과). 창 끝까지 넓혀도 점이 없는 시리즈가 있을 때만 창 전체와 이웃 행을 읽는다.
     """
     store = raw_store(meta)
-    window = XRange(hover_x - search_width, hover_x + search_width)
-    rows = store.read_range(x_column, window, series, include_neighbors=True)
     x_info = next((c for c in meta.columns if c.name == x_column), None)
     if timezone and x_info is not None:
         x_info = x_info.model_copy(update={"timezone": timezone})
 
-    points = []
+    radius = min(search_width, _first_radius(store.zone_map(x_column), hover_x))
+    while radius < search_width:
+        rows = store.read_range(x_column, XRange(hover_x - radius, hover_x + radius), series)
+        found = _nearest_in(rows, series, hover_x)
+        if len(found) == len(series) and all(abs(x - hover_x) < radius for x, _ in found.values()):
+            return _points(found, series, x_info)
+        radius *= 2
+
+    window = XRange(hover_x - search_width, hover_x + search_width)
+    rows = store.read_range(x_column, window, series, include_neighbors=True)
+    return _points(_nearest_in(rows, series, hover_x), series, x_info)
+
+
+def _first_radius(zone_map: ZoneMap, hover_x: float) -> float:
+    """hover_x 둘레 HOVER_FIRST_RADIUS_ROWS행쯤 되는 x 폭 (근처 로우그룹의 평균 행 간격으로)."""
+    finite = np.isfinite(zone_map.x_min) & np.isfinite(zone_map.x_max)
+    if not finite.any():
+        return math.inf
+    centers = (zone_map.x_min[finite] + zone_map.x_max[finite]) / 2
+    nearest = int(np.argmin(np.abs(centers - hover_x)))
+    span = float(zone_map.x_max[finite][nearest] - zone_map.x_min[finite][nearest])
+    rows = max(1, int(zone_map.row_counts[finite][nearest]))
+    spacing = span / rows
+    return spacing * HOVER_FIRST_RADIUS_ROWS if spacing > 0 else math.inf
+
+
+Point = tuple[float, float]  # (x 정규 좌표, y)
+
+
+def _nearest_in(rows: RangeRows, series: list[str], hover_x: float) -> dict[str, Point]:
+    """시리즈별 (x, y): 읽은 행 중 y가 유효하고 x가 가장 가까운 행 (같으면 앞 행)."""
+    found: dict[str, Point] = {}
     for name in series:
         y = rows.table.column(name).to_numpy(zero_copy_only=False).astype(np.float64)
         valid = np.flatnonzero(~np.isnan(y))
         if len(valid) == 0:
             continue
         nearest = int(valid[np.argmin(np.abs(rows.x[valid] - hover_x))])
-        x = float(rows.x[nearest])
-        points.append(CrosshairPoint(name, x, float(y[nearest]), format_x(x, x_info)))
-    return points
+        found[name] = (float(rows.x[nearest]), float(y[nearest]))
+    return found
+
+
+def _points(
+    found: dict[str, Point], series: list[str], x_info: ColumnInfo | None
+) -> list[CrosshairPoint]:
+    return [
+        CrosshairPoint(name, x, y, format_x(x, x_info))
+        for name in series
+        if name in found
+        for x, y in [found[name]]
+    ]
 
 
 @dataclass(frozen=True, slots=True)
