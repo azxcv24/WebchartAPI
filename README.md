@@ -66,8 +66,10 @@ docker run -d -p 8000:8000 -e WEBCHART_REDIS_URL=redis://<redis-host>:6379/0 \
 # 또는 직접
 pip install -e .                    # S3·FTP·SFTP·SMB·ClickHouse 커넥터까지: pip install -e ".[connectors]"
 docker run -d -p 6379:6379 redis:7-alpine
-WEBCHART_DATA_DIR=./data uvicorn webchart.main:app --port 8000
+WEBCHART_DATA_DIR=./data uvicorn webchart.main:app --port 8000 --ws-per-message-deflate false
 ```
+
+`--ws-per-message-deflate false`는 WebSocket 압축을 끈다. 타일은 이미 압축된 PNG라 다시 압축해도 작아지지 않고 서버 CPU만 쓴다 (Docker 이미지는 기본으로 끈다).
 
 **1. 데이터 올리기** (CSV, Parquet, JSON, Excel, TSV). 서버가 x축으로 정렬된 Parquet으로 바꿔 둔다. 정렬되지 않은 원본은 메모리를 일정하게 쓰는 바깥 정렬로 정렬한다.
 
@@ -161,34 +163,39 @@ flowchart LR
 
 ## 성능
 
-16코어, 시리즈 2개, 캐시 없이 처음 그릴 때.
+시리즈 2개, 캐시 없이 처음 그릴 때. 2,000만·1억 행은 개발 장비(16코어, 다른 서비스와 함께 써서 시간 편차가 크다), 10억 행은 클라우드 VM(GCP n2-highmem-32: vCPU 32 = 16코어, RAM 256GB, 로컬 NVMe)에서 쟀다.
 
 | 단계 | 2,000만 행 | 1억 행 | 10억 행 |
 |---|---:|---:|---:|
-| 인제스트, x로 정렬된 원본 | 6.5s | 17.4s | 40.5s |
-| 인제스트, 뒤섞인 원본 (바깥 정렬) | — | — | 11분 10초 |
-| 인제스트 최대 메모리 (프로세스 RSS) | — | 8GB | 20GB (뒤섞인 원본 21GB) |
-| 피라미드 빌드 | 2.3s (420MB) | 17.8s (1.9GB) | 128s (3.5GB) |
-| 타일 1장, 전체 화면 (피라미드) | 0.03s | 0.03s | 0.04s |
-| 타일 1장, 깊은 줌 (원본 범위 읽기) | 0.02s | 0.03s | 0.05s |
-| 정적 이미지, 전체 범위 | 1.2s (원본) | 0.11s (피라미드) / 5.6s (원본) | 0.29s (피라미드) / 77s (원본) |
-| 타일 64장 한 화면 (그리기 프로세스 8) | — | 0.28s | 0.38s |
+| 인제스트, x로 정렬된 원본 | 1.1s | 6.1s | 88s |
+| 인제스트, 뒤섞인 원본 (바깥 정렬) | — | — | 7분 17초 |
+| 인제스트 최대 메모리, 정렬된 원본 | 0.4GB 이하 | 0.4GB 이하 | 0.27GB |
+| 피라미드 빌드 | 4.4s (550MB) | 21s (1.8GB) | 188s (3.5GB) |
+| 타일 1장, 전체 화면 (피라미드) | 0.03s | 0.14s | 0.05s |
+| 타일 1장, 깊은 줌 (원본 범위 읽기) | 0.04s | 0.13s | 0.32s |
+| 정적 이미지, 전체 범위 | 1.1s (원본) | 0.52s (피라미드) / 6.4s (원본) | 0.34s (피라미드) / 112s (원본) |
+| 타일 64장 한 화면 (그리기 프로세스 8) | 0.22s | 0.83s | 0.26s |
 
-데이터가 10배 커져도 타일은 거의 그대로다. 전체 화면은 피라미드에서, 깊은 줌은 보이는 구간의 원본만 읽어서 그리기 때문이다. 정적 이미지는 두 경로 모두 exact다. 10억 행은 변환본과 피라미드로 디스크 28GB를 썼고, 뒤섞인 원본을 정렬하는 동안에는 임시 파일까지 최대 72GB를 썼다. 정렬 메모리는 원본 크기와 무관하다(`INGEST_SORT_MEMORY_BYTES`의 약 3배).
+- 데이터가 10배 커져도 피라미드 타일은 거의 그대로다. 전체 화면은 피라미드에서, 깊은 줌은 보이는 구간의 원본만 읽어서 그리기 때문이다. 정적 이미지는 두 경로 모두 exact다.
+- 인제스트는 원본을 배치로 하나씩 읽어 바로 쓰므로 메모리가 원본 크기와 무관하다. 10억 행에서 이전 방식(Dask)은 같은 VM에서 75.7초·17.2GB였다. 뒤섞인 원본은 정렬 단계가 `INGEST_SORT_MEMORY_BYTES`(1GB)의 약 2~3배를 쓴다.
+- 깊은 줌 타일 시간에는 그리기 프로세스가 처음 원본을 열 때 zone map을 만드는 시간이 들어 있다 (10억 행 약 0.2초, 프로세스마다 한 번).
+- 10억 행은 변환본과 피라미드로 디스크 22GB를 썼고, 뒤섞인 원본을 정렬하는 동안에는 원본과 임시 파일까지 최대 61GB를 썼다.
 
-- 2,000만·1억 행: RAM 125GB 장비에서 쟀다.
-- 10억 행: 클라우드 VM(GCP n2-highmem-32, vCPU 32 = 16코어, RAM 256GB, 로컬 NVMe)에서 쟀다. 같은 VM에서 1억 행도 다시 재 보니 피라미드 빌드 18.1s, 타일 0.04s로 위 표와 비슷했다.
+**동시 사용자** (10억 행, 같은 VM에서 서버·Redis·클라이언트를 함께 돌렸다). 설정마다 서버를 새로 띄우고 곧바로 부하를 걸었다. 클라이언트마다 줌인·줌아웃·이동 중 하나를 하고 0.2~1초 쉰다. 프레임 절반 뒤에는 호버도 보낸다. "보이는 타일"은 viewport를 보낸 때부터 화면에 보이는 타일을 모두 받을 때까지(사용자가 기다리는 시간), "프레임"은 양옆 프리페치 타일까지 받을 때까지다.
 
-**동시 사용자** (10억 행, 같은 VM에서 서버와 클라이언트를 함께 돌렸다). 클라이언트마다 줌인·줌아웃·이동 중 하나를 하고 0.2~1초 쉰다. 프레임 절반 뒤에는 호버도 보낸다. 지연은 viewport를 보낸 때부터 그 화면의 타일을 모두 받을 때까지다.
+| 동시 사용자 | uvicorn 워커 | 초당 프레임 | 보이는 타일 p50 / p95 / p99 | 프레임 p95 | 첫 프레임 최대 | 호버 p50 / p95 |
+|---:|---:|---:|---:|---:|---:|---:|
+| 16 | 1 | 25 | 3 / 47 / 83ms | 88ms | 90ms | 16 / 21ms |
+| 64 | 1 | 96 | 3 / 61 / 130ms | 251ms | 185ms | 19 / 36ms |
+| 128 | 1 | 122 | 6 / 86 / 202ms | 1.4s | 409ms | 26 / 55ms |
+| 64 | 4 (그리기 프로세스 4개씩) | 99 | 3 / 64 / 138ms | 138ms | 69ms | 16 / 24ms |
+| 128 | 4 (그리기 프로세스 4개씩) | 176 | 3 / 103 / 197ms | 833ms | 136ms | 18 / 33ms |
 
-| 동시 사용자 | uvicorn 워커 | 초당 프레임 | 지연 p50 | p95 | p99 |
-|---:|---:|---:|---:|---:|---:|
-| 16 | 1 | 21 | 8ms | 238ms | 451ms |
-| 64 | 1 | 50 | 342ms | 1.4s | 2.6s |
-| 64 | 4 (그리기 프로세스 4개씩) | 66 | 39ms | 790ms | 1.4s |
-
-- 모든 프레임이 exact였고 오류는 없었다. 타일 캐시 적중률은 약 89%였다.
-- 32명이 10분 동안 3만 프레임을 받는 사이 서버 메모리는 늘지 않았다(시작 5.98GB → 끝 5.90GB).
+- 모든 프레임이 exact였다. 타일 캐시 적중률은 약 91%였다.
+- v0.2.0의 같은 측정: 64명·워커 1개에서 초당 50프레임, 프레임 p50 342ms·p95 1.4s. 새로 띄운 서버의 첫 프레임은 최대 9.3초(워커 4개는 16.6초)였다.
+- 그리기가 포화되면 보이는 타일을 프리페치보다 먼저 그린다. 그래서 128명·워커 1개에서 프레임 p95는 1.4초여도 보이는 타일은 p95 86ms다.
+- 128명·워커 1개에서는 세션 생성 요청 29개가 서버 오류로 실패했다. 원인은 아직 모른다 (워커 4개와 개발 장비 1억 행 128명에서는 없었다).
+- 32명이 10분 동안 3만 프레임을 받는 사이 서버 익명 메모리(힙)는 1.9GB에서 더 늘지 않았다. RSS에는 mmap한 Parquet·피라미드 페이지가 들어가 읽을수록 커진다(최대 19GB).
 - 사용자가 많으면 워커를 늘린다. 워커끼리는 Redis로 타일 캐시와 실시간 추가 알림을 나눈다.
 
 1억 행에서 휠 줌·드래그를 2.8초 동안 40번(viewport 요청 72개) 몰아 보내도, 중간 프레임은 모두 취소되고 마지막 입력 0.26초 뒤에 최종 화면이 왔다. 측정 스크립트는 [`scripts/bench/`](scripts/bench/)에 있다 (`bench_pipeline.py`: 단계별 시간·메모리, `bench_load.py`: 동시 사용자).
@@ -271,8 +278,10 @@ flowchart LR
 | `CORS_ALLOW_ORIGINS` | `["http://localhost:3000"]` | 허용할 브라우저 출처 |
 | `RATE_LIMIT_PER_MINUTE` | 120 | API 키(없으면 IP)별 분당 요청 수 |
 | `TILE_SIZE` | 512 | 타일 px (2의 거듭제곱) |
-| `RENDER_POOL_SIZE` | 8 | 데이터 읽기·집계 스레드 수 |
-| `PAINT_PROCESSES` | `min(8, CPU/2)` | matplotlib 그리기 프로세스 수 (0이면 스레드) |
+| `PAINT_PROCESSES` | `min(8, CPU/2)` | 타일을 읽고·집계하고·그리는 프로세스 수 (0이면 서버 프로세스의 스레드) |
+| `RENDER_POOL_SIZE` | 8 | 동시에 그리는 타일 수 (`PAINT_PROCESSES`보다 작으면 그 값을 쓴다) |
+| `INTERACTIVE_POOL_SIZE` | 4 | 프레임 계획·호버·구간 통계 스레드 수 (타일 렌더와 따로 둔다) |
+| `SLOW_FRAME_LOG_MS` | 2000 | WS 프레임이 이보다 오래 걸리면 단계별 시간을 경고 로그로 남긴다 (0이면 끔) |
 | `TILE_MEMORY_CACHE_BYTES` | 512MB | 메모리 타일 캐시 상한 |
 | `PYRAMID_MAX_LEVEL` / `PYRAMID_MAX_BYTES` | 24 / 4GB | 피라미드 깊이·크기 상한 |
 | `EXACT_RAW_ROW_BUDGET` | 20,000,000 | 정적 이미지에서 원본을 직접 읽을 행 수 상한 |
@@ -348,8 +357,8 @@ docker compose -f docker-compose.integration.yml down -v
 | 프로젝트 | 쓰는 곳 | 라이선스 |
 |---|---|---|
 | [FastAPI](https://github.com/fastapi/fastapi), [Starlette](https://github.com/encode/starlette), [Pydantic](https://github.com/pydantic/pydantic), [Uvicorn](https://github.com/encode/uvicorn) | API 서버, WebSocket, 설정 | MIT / BSD-3-Clause |
-| [Apache Arrow (pyarrow)](https://github.com/apache/arrow) | Parquet 범위 읽기 | Apache-2.0 |
-| [NumPy](https://github.com/numpy/numpy), [pandas](https://github.com/pandas-dev/pandas), [Dask](https://github.com/dask/dask) | 집계, 인제스트 | BSD-3-Clause |
+| [Apache Arrow (pyarrow)](https://github.com/apache/arrow) | Parquet 범위 읽기, 스트리밍 인제스트 | Apache-2.0 |
+| [NumPy](https://github.com/numpy/numpy), [pandas](https://github.com/pandas-dev/pandas) | 집계, 시간 문자열 파싱 | BSD-3-Clause |
 | [Matplotlib](https://github.com/matplotlib/matplotlib), [Pillow](https://github.com/python-pillow/Pillow) | 그리기, PNG 인코딩 | Matplotlib License / MIT-CMU |
 | [redis-py](https://github.com/redis/redis-py), [HTTPX](https://github.com/encode/httpx) | 캐시·세션, HTTP 커넥터 | MIT / BSD-3-Clause |
 

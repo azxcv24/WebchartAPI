@@ -4,6 +4,29 @@
 
 ## [Unreleased]
 
+### 성능
+- 인제스트가 원본을 Arrow 배치로 하나씩 읽어 바로 쓴다. 메모리가 원본 크기와 무관하다 (정렬 전 Dask 스테이징을 걷어 냈다).
+  실수·시간 컬럼은 사전 인코딩 없이 써서 쓰기가 약 6배 빠르고 파일은 약 25% 작다.
+  10억 행 인제스트의 최대 메모리가 17.2GB에서 0.27GB가 됐다. pyarrow 26부터 `ParquetFile`의 `pre_buffer` 기본값이
+  켜지며 파일 전체를 메모리에 쌓던 것도 끈다.
+- 줌아웃한 화면의 호버가 ±8px 창 전체 대신 커서 근처 원본만 읽는다. 결과는 같다.
+- 워커 하나의 처리량을 올렸다.
+  - 타일의 데이터 읽기·집계도 그리기 프로세스에서 한다 (GIL을 나눠 쓰지 않는다).
+  - 같은 타일을 여러 연결이 동시에 요청하면 한 번만 그린다.
+  - 그리기가 밀리면 보이는 타일을 프리페치보다 먼저 그린다.
+  - 프레임 계획·호버·구간 통계는 타일 렌더와 다른 스레드 풀에서 한다. 캐시된 타일만으로 끝나는 프레임은 렌더 대기열 뒤에 서지 않는다.
+- 서버는 그리기 프로세스가 모두 뜬 뒤에 요청을 받는다. 새로 띄운 서버의 첫 프레임이 느리던 문제를 고쳤다.
+
+### 바뀐 점
+- Dask 의존성을 뺐다. pyarrow 최소 버전은 19다 (스트리밍 JSON 읽기).
+- Docker 이미지가 WebSocket 압축(permessage-deflate)을 끈다. 타일은 이미 압축된 PNG라 CPU만 쓰고 있었다.
+  직접 띄울 때도 `uvicorn ... --ws-per-message-deflate false`를 권한다.
+- JSON 업로드는 전처럼 줄마다 객체 하나(JSON Lines)다. 첫 블록에 없던 필드는 버린다. pandas가 열 이름을 보고
+  하던 날짜 자동 변환(`timestamp` 열의 정수 등)은 하지 않는다. ISO 8601 문자열은 전처럼 시간으로 바뀐다.
+- 새 설정 `INTERACTIVE_POOL_SIZE`, `SLOW_FRAME_LOG_MS`. 새 지표 `webchart_frame_seconds`,
+  `webchart_thread_queue_seconds`, `webchart_thread_run_seconds`.
+- `bench_load.py`가 보이는 타일이 다 올 때까지의 지연(사용자가 기다리는 시간), 첫 프레임, 가장 느린 응답을 낸다.
+
 ### 보안
 - S3 사용자 엔드포인트(MinIO 등)와 SMB 커넥터도 SSRF 가드가 검사한 IP로만 접속한다(DNS 리바인딩 방지). S3 서명·Host 헤더·TLS 이름과 SMB 인증 대상(SPN)·UNC 경로는 원래 이름을 그대로 쓴다. 이제 모든 원격 커넥터가 주소를 고정한다.
 - 그래서 `[connectors]`의 smbprotocol 최소 버전을 1.17로 올렸다 (IP로 접속하면서 인증 대상 이름을 지정하는 `hostname_override`가 이 버전부터 있다).

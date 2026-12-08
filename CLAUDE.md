@@ -8,8 +8,8 @@ WebchartAPI는 대용량 데이터(수백 GB)를 서버사이드에서 차트로
 
 - **Language**: Python 3.11+
 - **Framework**: FastAPI (async)
-- **Data Processing**: pyarrow (범위 읽기), numpy (집계 커널), Dask (인제스트)
-- **Chart Rendering**: Matplotlib Agg (그리기 프로세스 풀), numpy 밀도 래스터
+- **Data Processing**: pyarrow (범위 읽기, 배치 스트리밍 인제스트), numpy (집계 커널)
+- **Chart Rendering**: Matplotlib Agg (타일은 읽기·집계·그리기를 프로세스 풀에서), numpy 밀도 래스터
 - **Real-time**: WebSocket (starlette)
 - **Cache**: Redis
 - **Data Format**: Apache Parquet (canonical storage)
@@ -34,12 +34,14 @@ src/webchart/
 │                           #   y_ranges, density, interaction, pyramids, pyramid_jobs(자동 빌드),
 │                           #   append, live, axes, chart_registry
 ├── services/
-│   ├── ingest/             # 커넥터, sorted_layout(x 정렬 저장·바깥 정렬), time_columns
+│   ├── ingest/             # 커넥터, batch_source(배치 읽기), sorted_layout(x 정렬 저장·바깥 정렬),
+│   │                       #   time_columns, s3_pinning(S3 IP 고정)
 │   ├── data/               # access(메타·read_window), x_domain(정규 좌표), downsample(이전 호환 근사)
 │   ├── render/             # matplotlib_renderer, painters(레지스트리)
 │   └── session/            # manager, stream(WS v2)
 ├── cache/                  # redis_cache(L2), memory_cache(L1)
-├── core/                   # errors, concurrency(스레드·프로세스 풀), metrics
+├── core/                   # errors, concurrency(렌더·대화형 스레드 풀, 그리기 프로세스 풀), metrics,
+│                           #   priority_gate(보이는 타일 우선)
 ├── testing/                # 합성 데이터, 래스터 비교 (오라클용)
 └── web/                    # 레퍼런스 뷰어 (webchart.js, viewer.html)
 tests/oracle/               # 무왜곡 오라클 (원본 전체 렌더와 비교)
@@ -58,6 +60,9 @@ LTTB 등은 `downsample_algorithm`으로 고를 때만 쓰는 근사다(exact=fa
 plan(application/windows.py: 피라미드 | 원본 | 피라미드 재묶기) → fetch → project(application/layers.py
 레지스트리) → paint(services/render/painters.py 레지스트리, 그리기 프로세스 풀) → L1/L2 캐시.
 타일과 정적 렌더가 같은 경로다. 응답에 exact/source를 붙인다.
+타일은 fetch·project·paint를 모두 그리기 프로세스에서 한다(tiles.render_tile, GIL 회피). 같은 타일은
+한 번만 그리고(single-flight), 보이는 타일을 프리페치보다 먼저 그린다(core/priority_gate.py).
+그리기 프로세스는 피라미드 빌드를 걸지 않는다: PyramidBuildingError를 서버가 받아 판단한다.
 x범위를 지정하지 않은 정적 렌더는 자동 범위를 피라미드 최상세 경계에 1px 미만으로 맞춰(snap_auto_view)
 원본 없이 정확하다.
 
@@ -86,7 +91,7 @@ crosshair · range_stats · data_appended.
 pip install -e ".[dev]"
 
 # 개발 서버 (Redis 필요)
-uvicorn webchart.main:app --reload --host 0.0.0.0 --port 8000
+uvicorn webchart.main:app --reload --host 0.0.0.0 --port 8000 --ws-per-message-deflate false
 
 # 테스트 (오라클 포함)
 pytest tests/ -v
@@ -114,7 +119,8 @@ ruff format src/ tests/ scripts/
 
 - 모든 API 엔드포인트는 `/api/v1/` 접두사 사용
 - Pydantic v2 모델 사용 (request/response schemas)
-- 비동기 I/O 우선. 막히는 작업은 `run_in_thread`(렌더 스레드 풀), matplotlib 그리기는 `paint`(프로세스 풀)
+- 비동기 I/O 우선. 막히는 작업은 `run_in_thread`(렌더 스레드 풀), 짧은 대화형 작업(프레임 계획·호버·구간
+  통계)은 `run_interactive`(대화형 풀), 그리기는 `paint`(프로세스 풀, 인자는 pickle 가능해야 한다)
 - 데이터 수집 커넥터는 `IngestBackend` 프로토콜 구현
 - 새 차트 종류는 `application/layers.py`의 PROJECTIONS와 `services/render/painters.py`의 PAINTERS에 등록
 - 캐시 키 형식: `{type}:{dataset_id}:{...}` (타일: `tile:{dataset}:{data_version}:{그림 해시}:{z}-{i}@{dpr}x:e{세대}`)
