@@ -47,6 +47,7 @@ from webchart.services.data.access import (
     save_dataset_meta,
 )
 from webchart.services.data.x_domain import canonical_from_arrow, canonical_scalar
+from webchart.services.ingest.sorted_layout import parquet_write_options
 
 logger = logging.getLogger("webchart.application.append")
 
@@ -167,7 +168,12 @@ def _write_rows(meta: DatasetMeta, table: pa.Table) -> None:
     ]
     path = data_dir / f"part.{max(numbers, default=-1) + 1}.parquet"
     staging = path.with_suffix(".tmp")
-    pq.write_table(table, staging, row_group_size=settings.ingest_row_group_rows)
+    pq.write_table(
+        table,
+        staging,
+        row_group_size=settings.ingest_row_group_rows,
+        **parquet_write_options(table.schema),
+    )
     staging.rename(path)  # 읽는 쪽이 반쯤 쓴 파일을 보지 않게
 
 

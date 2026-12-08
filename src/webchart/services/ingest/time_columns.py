@@ -10,19 +10,20 @@ CSV·TSV·JSON은 시간 값을 문자열로 담는다. 문자열로 저장하�
 시간대 처리
 - 오프셋이 없는 값(naive)은 그대로 naive timestamp로 저장한다 (벽시계 값 유지).
 - 오프셋이 있는 값은 UTC timestamp로 저장한다. 오프셋이 섞여 있어도 UTC로 통일된다.
+- 표본에는 오프셋이 없었는데 뒤쪽에 오프셋 있는 값이 섞이면, 그 값만 UTC 벽시계로 바꾼다.
+
+인제스트는 배치 단위로 바꾼다 (parse_time_columns). 감지는 첫 배치의 표본으로 한 번 한다.
 """
 
 import datetime as dt
-import logging
 import warnings
 from dataclasses import dataclass
 
-import dask.dataframe as dd
 import pandas as pd
+import pyarrow as pa
+import pyarrow.compute as pc
 
-logger = logging.getLogger("webchart.ingest.time_columns")
-
-# 감지에 쓰는 표본 행 수 (첫 파티션 앞부분)
+# 감지에 쓰는 표본 행 수 (첫 배치 앞부분)
 SAMPLE_ROWS = 1000
 
 
@@ -31,6 +32,11 @@ class TimeColumn:
     name: str
     is_tz_aware: bool
     is_text: bool = True  # False면 날짜 값(date)이라 ISO 8601 파싱 형식을 쓰지 않는다
+
+    @property
+    def arrow_type(self) -> pa.DataType:
+        """변환 뒤 타입: timestamp[ns], 오프셋이 있던 컬럼은 UTC."""
+        return pa.timestamp("ns", tz="UTC" if self.is_tz_aware else None)
 
 
 def detect_time_columns(sample: pd.DataFrame) -> list[TimeColumn]:
@@ -51,29 +57,64 @@ def detect_time_columns(sample: pd.DataFrame) -> list[TimeColumn]:
     return detected
 
 
-def parse_time_columns(ddf: dd.DataFrame, columns: list[TimeColumn]) -> dd.DataFrame:
-    """감지된 컬럼을 timestamp로 바꾼다.
+def parse_time_columns(batch: pa.RecordBatch, columns: list[TimeColumn]) -> pa.RecordBatch:
+    """배치에서 감지된 컬럼을 timestamp로 바꾼다.
 
     표본 밖에서 파싱되지 않는 값은 NaT(결측)가 된다. 대용량 인제스트 전체를 값 하나
     때문에 실패시키지 않기 위해서이고, 결측 개수는 스키마 통계(null_count)에 드러난다.
     """
+    if not columns:
+        return batch
+    arrays = list(batch.columns)
+    fields = list(batch.schema)
     for column in columns:
-        ddf[column.name] = dd.to_datetime(
-            ddf[column.name],
-            format="ISO8601" if column.is_text else None,
-            utc=column.is_tz_aware,
-            errors="coerce",
-        )
-        logger.info(f"시간 컬럼으로 변환: {column.name} (tz-aware={column.is_tz_aware})")
-    return ddf
+        index = batch.schema.get_field_index(column.name)
+        arrays[index] = _to_timestamp(batch.column(index), column)
+        fields[index] = pa.field(column.name, column.arrow_type)
+    return pa.RecordBatch.from_arrays(arrays, schema=pa.schema(fields))
+
+
+def time_schema(schema: pa.Schema, columns: list[TimeColumn]) -> pa.Schema:
+    """parse_time_columns를 거친 배치의 스키마."""
+    for column in columns:
+        index = schema.get_field_index(column.name)
+        schema = schema.set(index, pa.field(column.name, column.arrow_type))
+    return schema
+
+
+def _to_timestamp(values: pa.Array, column: TimeColumn) -> pa.Array:
+    """값 배열 → timestamp[ns] (tz-aware면 UTC).
+
+    Arrow의 ISO 8601 파서를 먼저 쓴다. 파싱에 성공한 값은 pandas `to_datetime(format="ISO8601")`과
+    같고 수십 배 빠르다. Arrow가 받지 않는 형식(예: `20260101`, 오프셋 없는 값을 UTC로 읽기)이나
+    잘못된 값이 하나라도 있으면 그 배치는 pandas로 파싱한다.
+    """
+    try:
+        return pc.cast(values, column.arrow_type)
+    except (pa.ArrowInvalid, pa.ArrowNotImplementedError):
+        pass
+    series = values.to_pandas()
+    text_format = "ISO8601" if column.is_text else None
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", FutureWarning)
+        try:
+            parsed = pd.to_datetime(
+                series, format=text_format, utc=column.is_tz_aware, errors="coerce"
+            )
+        except ValueError:
+            parsed = None
+    if parsed is None or not pd.api.types.is_datetime64_any_dtype(parsed):
+        # 오프셋 없는 컬럼에 오프셋 있는 값이 섞였다: 그 값은 UTC 벽시계로 바꾼다
+        parsed = pd.to_datetime(
+            series, format=text_format, utc=True, errors="coerce"
+        ).dt.tz_localize(None)
+    return pa.Array.from_pandas(parsed, type=column.arrow_type)
 
 
 def _is_date_column(values: pd.Series) -> bool:
     """날짜 전용 값(시각 없음)인지: Arrow date 타입이거나 datetime.date 객체."""
     dtype = values.dtype
     if isinstance(dtype, pd.ArrowDtype):
-        import pyarrow as pa
-
         return bool(pa.types.is_date(dtype.pyarrow_dtype))
     if not pd.api.types.is_object_dtype(dtype):
         return False

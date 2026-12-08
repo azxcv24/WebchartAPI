@@ -8,10 +8,12 @@ import asyncio
 from pathlib import Path
 
 import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
 
 from webchart.config import settings
+from webchart.infrastructure.raw_store import data_files
 from webchart.models.dataset import DatasetMeta, RemoteSourceSpec
-from webchart.services.data import access
 from webchart.services.ingest.base import IngestBackend
 from webchart.services.ingest.clickhouse import ClickHouseIngestBackend
 from webchart.services.ingest.ftp import FtpIngestBackend
@@ -150,7 +152,8 @@ async def ingest(spec: RemoteSourceSpec, dataset_id: str = "ds") -> DatasetMeta:
 
 def read_dataset(dataset_id: str = "ds") -> pd.DataFrame:
     """저장된 데이터셋 전체를 x 순서로 읽는다."""
-    frame = access.read_full(dataset_id).compute()
+    data_dir = settings.data_dir / "datasets" / dataset_id / "data"
+    frame = pa.concat_tables(pq.read_table(path) for path in data_files(data_dir)).to_pandas()
     return frame.sort_values("x").reset_index(drop=True)
 
 

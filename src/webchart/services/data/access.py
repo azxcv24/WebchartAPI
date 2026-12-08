@@ -1,7 +1,6 @@
 """데이터셋 접근: 메타데이터 저장소와 원본 범위 읽기의 진입점.
 
-범위 읽기는 infrastructure/raw_store.py(zone map + pyarrow)로, 전체를 훑는 작업
-(미리보기 등)은 Dask로 한다.
+범위 읽기는 infrastructure/raw_store.py(zone map + pyarrow)로 한다.
 """
 
 import logging
@@ -10,12 +9,18 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
-import dask.dataframe as dd
 import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
 
 from webchart.config import settings
 from webchart.core.errors import DatasetNotFoundError
-from webchart.infrastructure.raw_store import RawStore, forget_dataset, raw_store_for
+from webchart.infrastructure.raw_store import (
+    RawStore,
+    data_files,
+    forget_dataset,
+    raw_store_for,
+)
 from webchart.models.dataset import DatasetMeta
 
 try:
@@ -74,14 +79,6 @@ def save_dataset_meta(meta: DatasetMeta) -> None:
     staging.replace(meta_path)
 
 
-def read_full(dataset_id: str) -> dd.DataFrame:
-    """원본 전체를 지연 평가 Dask DataFrame으로 연다."""
-    data_dir = _dataset_dir(dataset_id) / "data"
-    if not data_dir.exists():
-        raise DatasetNotFoundError(dataset_id)
-    return dd.read_parquet(data_dir)
-
-
 def raw_store(meta: DatasetMeta) -> RawStore:
     """데이터셋의 원본 저장소. (data_version, 세대)마다 캐시해 재사용한다."""
     # 실시간 추가는 파일을 늘리므로 세대(generation)가 바뀌면 zone map을 새로 만든다
@@ -90,9 +87,18 @@ def raw_store(meta: DatasetMeta) -> RawStore:
 
 
 def read_sample(dataset_id: str, n: int = 100) -> pd.DataFrame:
-    """미리보기용 앞쪽 n행. 첫 파티션만 읽으므로 싸다."""
-    ddf = read_full(dataset_id)
-    return ddf.head(n, compute=True)
+    """미리보기용 앞쪽 n행. 앞쪽 로우그룹만 읽으므로 싸다."""
+    files = data_files(_dataset_dir(dataset_id) / "data")
+    schema = pq.ParquetFile(files[0]).schema_arrow if files else pa.schema([])
+    batches: list[pa.RecordBatch] = []
+    remaining = n
+    for path in files:
+        for batch in pq.ParquetFile(path).iter_batches(batch_size=remaining):
+            batches.append(batch.slice(0, remaining))
+            remaining -= len(batches[-1])
+            if remaining <= 0:
+                return pa.Table.from_batches(batches, schema=schema).to_pandas()
+    return pa.Table.from_batches(batches, schema=schema).to_pandas()
 
 
 def list_datasets(limit: int = 100, offset: int = 0) -> list[DatasetMeta]:

@@ -4,10 +4,12 @@ HTTP 업로드와 모든 인제스트 커넥터가 결국 이 모듈의 convert_
 write_table_to_parquet으로 데이터셋을 만든다. 상태는 데이터셋 디렉터리의 meta.json에 둔다.
 """
 
+import itertools
+import logging
 import uuid
+from collections.abc import Iterator
 from pathlib import Path
 
-import dask.dataframe as dd
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -17,13 +19,17 @@ from webchart.config import settings
 from webchart.core.errors import DatasetProcessingError, UnsupportedFormatError
 from webchart.infrastructure.raw_store import data_files
 from webchart.models.dataset import DatasetMeta, DatasetStatus
+from webchart.services.ingest.batch_source import BatchSource, open_batches, table_batches
 from webchart.services.ingest.schema_detect import detect_schema
 from webchart.services.ingest.sorted_layout import choose_sort_column, write_sorted
 from webchart.services.ingest.time_columns import (
     SAMPLE_ROWS,
     detect_time_columns,
     parse_time_columns,
+    time_schema,
 )
+
+logger = logging.getLogger("webchart.ingest.upload")
 
 CHUNK_SIZE = 64 * 1024 * 1024  # 업로드 읽기 단위, 64 MiB
 
@@ -119,13 +125,11 @@ def write_table_to_parquet(
     try:
         if isinstance(table, pa.Table):
             nbytes = table.nbytes
-            df = table.to_pandas()
         else:
-            df = table
-            nbytes = int(df.memory_usage(deep=True).sum())
-        partitions = max(1, nbytes // _PARTITION_BYTES)
-        ddf = dd.from_pandas(df, npartitions=int(partitions))
-        return _store_dataset(ddf, dataset_id, name, source_format, nbytes, sort_column)
+            nbytes = int(table.memory_usage(deep=True).sum())
+        return _store_dataset(
+            table_batches(table), dataset_id, name, source_format, nbytes, sort_column
+        )
     except DatasetProcessingError:
         raise
     except Exception as e:
@@ -137,6 +141,9 @@ def convert_to_parquet(
 ) -> DatasetMeta:
     """데이터 파일을 정렬된 Parquet 데이터셋으로 바꾸고 메타데이터를 반환한다.
 
+    원본을 배치 단위로 읽어 바로 쓰므로 메모리가 원본 크기와 무관하다
+    (services/ingest/batch_source.py).
+
     Args:
         source_path: 업로드·다운로드된 원본 파일. 끝나면 지운다.
         dataset_id: 데이터셋 ID
@@ -144,28 +151,15 @@ def convert_to_parquet(
             (services/ingest/sorted_layout.py의 choose_sort_column).
     """
     suffix = source_path.suffix.lower()
-
     try:
-        if suffix == ".csv" or suffix == ".tsv":
-            sep = "\t" if suffix == ".tsv" else ","
-            ddf = dd.read_csv(source_path, sep=sep, assume_missing=True)
-        elif suffix == ".parquet":
-            ddf = dd.read_parquet(source_path)
-        elif suffix == ".json":
-            ddf = dd.read_json(source_path)
-        elif suffix == ".xlsx":
-            df = pd.read_excel(source_path)
-            ddf = dd.from_pandas(df, npartitions=max(1, len(df) // 500_000))
-        else:
-            raise UnsupportedFormatError(suffix)
-
-        total_size = source_path.stat().st_size
-        partitions = max(1, total_size // _PARTITION_BYTES)
-        ddf = ddf.repartition(npartitions=int(partitions))
         return _store_dataset(
-            ddf, dataset_id, source_path.stem, suffix.lstrip("."), total_size, sort_column
+            open_batches(source_path),
+            dataset_id,
+            source_path.stem,
+            suffix.lstrip("."),
+            source_path.stat().st_size,
+            sort_column,
         )
-
     except (UnsupportedFormatError, DatasetProcessingError):
         raise
     except Exception as e:
@@ -175,12 +169,8 @@ def convert_to_parquet(
         source_path.unlink(missing_ok=True)
 
 
-# Dask 파티션 하나의 목표 크기(바이트)
-_PARTITION_BYTES = 128 * 1024 * 1024
-
-
 def _store_dataset(
-    ddf: dd.DataFrame,
+    source: BatchSource,
     dataset_id: str,
     name: str,
     source_format: str,
@@ -191,13 +181,23 @@ def _store_dataset(
     dest_dir = settings.data_dir / "datasets" / dataset_id
     dest_dir.mkdir(parents=True, exist_ok=True)
 
-    # 문자열·날짜로 들어온 시간 컬럼을 timestamp로 바꾼다 (D3)
-    sample = ddf.head(SAMPLE_ROWS, npartitions=1, compute=True)
-    ddf = parse_time_columns(ddf, detect_time_columns(sample))
+    # 문자열·날짜로 들어온 시간 컬럼을 timestamp로 바꾼다 (D3). 감지는 앞쪽 표본으로 한 번.
+    batches = iter(source.batches)
+    head = _take_rows(batches, SAMPLE_ROWS)
+    sample = pa.Table.from_batches(head, schema=source.schema).slice(0, SAMPLE_ROWS)
+    time_columns = detect_time_columns(sample.to_pandas())
+    for column in time_columns:
+        logger.info(f"시간 컬럼으로 변환: {column.name} (tz-aware={column.is_tz_aware})")
+    schema = time_schema(source.schema, time_columns)
+    parsed_head = [parse_time_columns(batch, time_columns) for batch in head]
 
     # 정렬 컬럼은 시간 변환 뒤의 표본으로 고른다 (시간 문자열도 후보가 되도록)
-    chosen = choose_sort_column(ddf.head(SAMPLE_ROWS, npartitions=1, compute=True), sort_column)
-    write_sorted(ddf, dest_dir / "data", chosen)
+    parsed_sample = pa.Table.from_batches(parsed_head, schema=schema).slice(0, SAMPLE_ROWS)
+    chosen = choose_sort_column(parsed_sample.to_pandas(), sort_column)
+    parsed = itertools.chain(
+        parsed_head, (parse_time_columns(batch, time_columns) for batch in batches)
+    )
+    write_sorted(BatchSource(schema, parsed), dest_dir / "data", chosen)
     files = data_files(dest_dir / "data")
 
     meta = DatasetMeta(
@@ -215,3 +215,16 @@ def _store_dataset(
     )
     (dest_dir / "meta.json").write_text(meta.model_dump_json(indent=2))
     return meta
+
+
+def _take_rows(batches: Iterator[pa.RecordBatch], rows: int) -> list[pa.RecordBatch]:
+    """앞에서부터 행이 rows개 이상 모일 때까지(또는 끝까지) 배치를 꺼낸다."""
+    taken: list[pa.RecordBatch] = []
+    count = 0
+    while count < rows:
+        batch = next(batches, None)
+        if batch is None:
+            break
+        taken.append(batch)
+        count += batch.num_rows
+    return taken
