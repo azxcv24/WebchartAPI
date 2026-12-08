@@ -36,4 +36,7 @@ EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
     CMD curl -fsS http://127.0.0.1:8000/health || exit 1
 
-CMD ["uvicorn", "webchart.main:app", "--host", "0.0.0.0", "--port", "8000"]
+# --ws-per-message-deflate false: 타일은 이미 압축된 PNG라 WebSocket 압축은 CPU만 쓴다
+# (64명 부하에서 이벤트 루프 시간의 39%가 이 압축이었다).
+CMD ["uvicorn", "webchart.main:app", "--host", "0.0.0.0", "--port", "8000", \
+     "--ws-per-message-deflate", "false"]

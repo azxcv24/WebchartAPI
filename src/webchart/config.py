@@ -59,6 +59,8 @@ class Settings(BaseSettings):
 
     # 렌더 스레드 풀 크기. WS 연결 하나가 동시에 렌더하는 타일 수의 상한이기도 하다.
     render_pool_size: int = 8
+    # 대화형 스레드 풀 크기: 프레임 계획, 호버, 구간 통계 (렌더 대기열 뒤에 서지 않게 따로 둔다)
+    interactive_pool_size: int = 4
     # 그리기(matplotlib) 프로세스 수. matplotlib은 GIL에 묶여 스레드로는 늘지 않는다.
     # 0이면 렌더 스레드에서 그린다 (테스트·작은 서버).
     paint_processes: int = Field(default_factory=lambda: min(8, max(1, (os.cpu_count() or 2) // 2)))
@@ -68,6 +70,8 @@ class Settings(BaseSettings):
     tile_memory_cache_bytes: int = 512 * 1024**2
     # /metrics (Prometheus 텍스트) 노출 여부
     metrics_enabled: bool = True
+    # WS 프레임이 이보다 오래 걸리면 단계별 시간을 경고 로그로 남긴다 (밀리초, 0이면 끈다)
+    slow_frame_log_ms: float = 2000.0
 
     # 캐시 TTL (초): 타일 캐시, 마지막 접근 이후 세션 유지 시간
     tile_cache_ttl: int = 3600

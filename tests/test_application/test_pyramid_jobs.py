@@ -155,3 +155,42 @@ async def test_tile_renderer_reports_building_then_renders():
     request = TileRequest(meta, spec, plan.lattice, TileAddress(0, 0), 1, plan.y_ranges)
     rendered = await PipelineTileRenderer().render(request)
     assert rendered.source.startswith("pyramid:L")
+
+
+@pytest.fixture
+def paint_worker(tmp_data_dir, monkeypatch):
+    """그리기 프로세스 하나로 렌더한다 (fetch·project도 그 프로세스에서 한다)."""
+    from webchart.core import concurrency
+
+    concurrency.shutdown_render_pool()
+    monkeypatch.setattr(settings, "paint_processes", 1)
+    concurrency.init_render_pool()
+    yield
+    concurrency.shutdown_render_pool()
+
+
+async def test_paint_worker_leaves_build_decisions_to_server(paint_worker, monkeypatch):
+    """그리기 프로세스는 빌드를 걸지 않는다.
+
+    서버 프로세스가 빌드를 걸고, 빌드가 실패한 데이터 버전이면 원본으로 그린다.
+    """
+    from webchart.application import pyramids
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("디스크가 가득 찼다")
+
+    monkeypatch.setattr(pyramids, "build_pyramid", broken)  # 서버 프로세스의 빌드만 바꾼다
+    _ingest("auto-worker")
+    meta = get_dataset_meta("auto-worker")
+    spec = ChartSpec(dataset_id="auto-worker", x_axis={"column": "x"}, y_axis={"column": "y"})
+    lattice = lattice_for(meta, "x", settings.tile_size)
+    plan = plan_frame(meta, spec, lattice.domain, 0, prefetch_radius=0)
+    request = TileRequest(meta, spec, plan.lattice, TileAddress(0, 0), 1, plan.y_ranges)
+
+    with pytest.raises(PyramidBuildingError) as raised:
+        await PipelineTileRenderer().render(request)
+    assert raised.value.x_column == "x"
+    assert pyramid_jobs.wait_idle(30)  # 서버 프로세스에 걸린 빌드가 실패로 끝났다
+
+    rendered = await PipelineTileRenderer().render(request)
+    assert rendered.source == "raw" and rendered.is_exact

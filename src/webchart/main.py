@@ -14,7 +14,11 @@ from webchart.api.router import api_router
 from webchart.application.live import RedisEventRelay, dataset_events
 from webchart.cache.redis_cache import close_redis, init_redis
 from webchart.config import settings
-from webchart.core.concurrency import init_render_pool, shutdown_render_pool
+from webchart.core.concurrency import (
+    init_render_pool,
+    shutdown_render_pool,
+    wait_for_paint_workers,
+)
 from webchart.core.errors import WebchartError, webchart_error_to_http
 from webchart.core.logging import setup_logging
 from webchart.core.metrics import metrics
@@ -53,6 +57,8 @@ async def lifespan(app: FastAPI):
     # 첫 요청끼리 초기화 경쟁을 하지 않도록 싱글턴을 미리 만든다.
     init_render_pool()
     redis = await init_redis()
+    # 그리기 워커가 다 뜬 뒤에 요청을 받는다 (첫 프레임이 워커 기동을 기다리지 않게)
+    await wait_for_paint_workers()
     # 실시간 추가 알림을 모든 워커의 WS 세션에 나눈다 (워커 하나면 live_events="local")
     relay = None
     if settings.live_events == "redis":

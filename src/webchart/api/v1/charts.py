@@ -27,7 +27,7 @@ from webchart.application.tiles import (
 )
 from webchart.application.windows import lattice_for
 from webchart.config import settings
-from webchart.core.concurrency import run_in_thread
+from webchart.core.concurrency import run_in_thread, run_interactive
 from webchart.core.errors import WebchartError, webchart_error_to_http
 from webchart.domain.geometry import MAX_ZOOM, TileAddress
 from webchart.models.chart import ChartSpec, ImageFormat, RenderResult
@@ -174,7 +174,7 @@ async def chart_image(
     if x0 is not None and x1 is not None:
         overrides["x_axis"] = spec.x_axis.model_copy(update={"range": (x0, x1)})
     spec = spec.model_copy(update=overrides)
-    meta = await run_in_thread(get_dataset_meta, spec.dataset_id)
+    meta = await run_interactive(get_dataset_meta, spec.dataset_id)
     etag = hashlib.sha256(
         f"{chart_id}:{meta.data_version}:{meta.generation}:{x0}:{x1}:{w}:{h}:{extension.value}".encode()
     ).hexdigest()[:24]
@@ -217,8 +217,8 @@ async def chart_tile(
             status_code=404, detail={"code": "TILE_NOT_FOUND", "message": tile_name}
         )
 
-    meta = await run_in_thread(get_dataset_meta, spec.dataset_id)
-    plan = await run_in_thread(_zoom_plan, chart_id, meta, spec, zoom, dpr)
+    meta = await run_interactive(get_dataset_meta, spec.dataset_id)
+    plan = await run_interactive(_zoom_plan, chart_id, meta, spec, zoom, dpr)
     tile_request = TileRequest(
         meta, spec, plan.lattice, TileAddress(zoom, index), dpr, plan.y_ranges
     )

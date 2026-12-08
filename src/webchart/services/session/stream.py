@@ -28,6 +28,8 @@ from webchart.application.interaction import nearest_points, range_summary
 from webchart.application.live import DataAppended, dataset_events
 from webchart.application.pyramid_jobs import auto_pyramid_pending
 from webchart.application.tiles import (
+    PRIORITY_PREFETCH,
+    PRIORITY_VISIBLE,
     FramePlan,
     RenderedTile,
     TileRequest,
@@ -36,8 +38,9 @@ from webchart.application.tiles import (
 )
 from webchart.application.windows import lattice_for
 from webchart.config import settings
-from webchart.core.concurrency import run_in_thread
+from webchart.core.concurrency import run_interactive
 from webchart.core.errors import PyramidBuildingError, WebchartError
+from webchart.core.metrics import metrics
 from webchart.domain.geometry import MAX_ZOOM, ScreenTransform, TileAddress, XRange
 from webchart.domain.ticks import Tick
 from webchart.models.dataset import DatasetMeta
@@ -141,7 +144,7 @@ async def handle_ws_session(websocket: WebSocket, session_id: str) -> None:
     await websocket.accept()
     try:
         state = await get_session(session_id)
-        meta = await run_in_thread(get_dataset_meta, state.dataset_id)
+        meta = await run_interactive(get_dataset_meta, state.dataset_id)
     except WebchartError as error:
         await websocket.send_json(ErrorMessage(code=error.code, message=error.message).model_dump())
         await websocket.close()
@@ -176,7 +179,7 @@ async def _forward_appends(connection: Connection, events: "asyncio.Queue[DataAp
     x_column = connection.state.chart_config.x_axis.column
     while True:
         event = await events.get()
-        connection.meta = await run_in_thread(get_dataset_meta, event.dataset_id)
+        connection.meta = await run_interactive(get_dataset_meta, event.dataset_id)
         domain = lattice_for(connection.meta, x_column, settings.tile_size).domain
         await connection.send_json(
             DataAppendedMessage(
@@ -234,19 +237,25 @@ async def _stream_frame(connection: Connection, request: ViewportRequest) -> Non
         )
         return
 
+    timing = _FrameTiming(started)
     try:
         if auto_pyramid_pending(connection.meta, spec.x_axis.column):
             # 연결을 연 뒤 피라미드가 다 만들어졌을 수 있다 (자동 빌드)
-            connection.meta = await run_in_thread(get_dataset_meta, connection.meta.dataset_id)
+            connection.meta = await run_interactive(get_dataset_meta, connection.meta.dataset_id)
         zoom = request.zoom if request.zoom is not None else _auto_zoom(connection, view, request)
-        plan = await run_in_thread(plan_frame, connection.meta, spec, view, zoom, request.dpr)
+        plan = await run_interactive(plan_frame, connection.meta, spec, view, zoom, request.dpr)
+        timing.mark("plan")
         await _remember_viewport(connection, request, plan, zoom)
         await connection.send_json(_frame_begin(connection, request, plan, view, zoom))
+        timing.mark("begin")
 
         sent = cached = 0
         exact = True
         for batch in (plan.visible, plan.prefetch):  # 보이는 타일 먼저
-            pending = [asyncio.ensure_future(_render(connection, plan, tile)) for tile in batch]
+            priority = PRIORITY_VISIBLE if batch is plan.visible else PRIORITY_PREFETCH
+            pending = [
+                asyncio.ensure_future(_render(connection, plan, tile, priority)) for tile in batch
+            ]
             try:
                 for finished in asyncio.as_completed(pending):
                     tile = await finished
@@ -254,13 +263,23 @@ async def _stream_frame(connection: Connection, request: ViewportRequest) -> Non
                     sent += 1
                     cached += tile.source == "cache"
                     exact &= tile.is_exact
+                    if sent == 1:
+                        timing.mark("first_tile")
             finally:
                 for task in pending:
                     task.cancel()
+            if batch is plan.visible:
+                timing.mark("visible")
 
         elapsed_ms = (time.perf_counter() - started) * 1000
         await connection.send_json(FrameEnd(req_id=request.req_id, sent=sent, cached=cached,
                                             exact=exact, elapsed_ms=elapsed_ms))  # fmt: skip
+        metrics.observe(_FRAME, _FRAME_HELP, elapsed_ms / 1000)
+        if 0 < settings.slow_frame_log_ms <= elapsed_ms:
+            logger.warning(
+                f"느린 프레임 {elapsed_ms:.0f}ms ({timing.describe()}): 타일 {sent}장"
+                f"(캐시 {cached}), zoom={zoom}, session={connection.session_id}"
+            )
     except asyncio.CancelledError:
         raise  # 새 viewport가 이 프레임을 대체했다
     except PyramidBuildingError as error:
@@ -275,14 +294,34 @@ async def _stream_frame(connection: Connection, request: ViewportRequest) -> Non
         )
 
 
-async def _render(connection: Connection, plan: FramePlan, tile: TileAddress) -> RenderedTile:
+_FRAME = "webchart_frame_seconds"
+_FRAME_HELP = "WS 프레임 하나를 viewport 수신부터 frame_end까지 보낸 시간"
+
+
+@dataclass
+class _FrameTiming:
+    """프레임 단계별 경과 시간 (느린 프레임 진단 로그용)."""
+
+    started: float
+    marks: list[tuple[str, float]] = field(default_factory=list)
+
+    def mark(self, stage: str) -> None:
+        self.marks.append((stage, time.perf_counter()))
+
+    def describe(self) -> str:
+        return ", ".join(f"{stage} {(at - self.started) * 1000:.0f}ms" for stage, at in self.marks)
+
+
+async def _render(
+    connection: Connection, plan: FramePlan, tile: TileAddress, priority: int
+) -> RenderedTile:
     # 세마포어 대기 중에 취소되면 렌더 풀에 일을 넣지 않는다
     async with connection.render_slots:
         request = TileRequest(
             connection.meta, connection.state.chart_config, plan.lattice, tile, plan.dpr,
             plan.y_ranges,
         )  # fmt: skip
-        return await default_tile_renderer.render(request)
+        return await default_tile_renderer.render(request, priority)
 
 
 def _auto_zoom(connection: Connection, view: XRange, request: ViewportRequest) -> int:
@@ -382,7 +421,7 @@ async def _answer_hover(connection: Connection, request: HoverRequest) -> None:
         return
     hover_x, _ = transform.to_data(request.pixel_x, request.pixel_y)
     spec = connection.state.chart_config
-    points = await run_in_thread(
+    points = await run_interactive(
         nearest_points,
         connection.meta,
         spec.x_axis.column,
@@ -409,7 +448,7 @@ async def _answer_select(connection: Connection, request: SelectRequest) -> None
         )
         return
     spec = connection.state.chart_config
-    summary = await run_in_thread(
+    summary = await run_interactive(
         range_summary, connection.meta, spec.x_axis.column, spec.data_columns, x_range
     )
     await connection.send_json(

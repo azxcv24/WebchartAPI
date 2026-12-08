@@ -405,16 +405,18 @@ def _search(rows: IntArray, boundary: int, step: int) -> int | None:
 
 
 # 열린 배열 파일 캐시. mmap은 가볍지만 파일을 매번 다시 여는 비용을 아낀다.
-# 키에 inode를 넣는다: 새 storage 디렉터리의 파일은 새로 열고, 실시간 추가로 같은 파일을
-# 고치면(같은 inode) 공유 매핑이라 열어 둔 배열에서도 바뀐 값이 보인다.
+# 키는 경로다. storage 디렉터리는 빌드·격자 확장마다 새 이름이라 같은 경로가 다른 파일을
+# 가리키는 일이 없고, 실시간 추가는 같은 파일을 고치므로 공유 매핑인 열어 둔 배열에서도 바뀐
+# 값이 보인다. 이전에는 inode를 보려고 접근마다 stat을 불렀다. 타일 하나에 수십 번이고
+# 시스템 콜마다 GIL을 놓았다 다시 잡느라, 렌더 스레드가 많을 때 스레드 시간의 23%가 여기였다.
 _MAX_OPEN_ARRAYS = 4096
-_open_arrays: OrderedDict[tuple[str, int], npt.NDArray[Any]] = OrderedDict()
+_open_arrays: OrderedDict[str, npt.NDArray[Any]] = OrderedDict()
 _open_arrays_lock = threading.Lock()
 
 
 def open_array(path: Path) -> npt.NDArray[Any]:
     """읽기 전용 mmap 배열."""
-    key = (str(path), path.stat().st_ino)
+    key = str(path)
     with _open_arrays_lock:
         cached = _open_arrays.get(key)
         if cached is not None:

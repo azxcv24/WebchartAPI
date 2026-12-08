@@ -13,6 +13,7 @@ from webchart.application.windows import lattice_for
 from webchart.cache.memory_cache import ByteLRU
 from webchart.config import settings
 from webchart.core.metrics import Metrics, metrics, source_kind
+from webchart.core.priority_gate import PriorityGate
 from webchart.domain.geometry import TileAddress
 from webchart.models.chart import ChartSpec
 from webchart.services.data.access import get_dataset_meta
@@ -44,7 +45,7 @@ async def test_l1_then_l2_then_render(tmp_data_dir, fake_redis):
     request = TileRequest(meta, spec, lattice, TileAddress(0, 0), 1, plan.y_ranges)
 
     memory = ByteLRU(10**7)
-    renderer = CachedTileRenderer(PipelineTileRenderer(), memory)
+    renderer = CachedTileRenderer(PipelineTileRenderer(), memory, PriorityGate(2))
     before = {o: metrics.counter("webchart_tile_requests_total", outcome=o)
               for o in ("rendered", "l1_hit", "l2_hit")}  # fmt: skip
 

@@ -15,6 +15,24 @@ class WebchartError(Exception):
         self.code = code
         super().__init__(message)
 
+    def __reduce__(self) -> tuple[object, ...]:
+        """pickle: 하위 클래스 생성자 인자가 달라도 같은 예외로 되살린다.
+
+        그리기 프로세스에서 난 예외(PyramidBuildingError 등)가 서버 프로세스로 돌아올 때 쓴다.
+        기본 방식은 `cls(*args)`로 다시 만들어, 생성자 인자가 메시지와 다른 하위 클래스에서
+        실패한다 (실패하면 프로세스 풀 전체가 깨진다).
+        """
+        return (_restore_error, (type(self), self.message, dict(self.__dict__)))
+
+
+def _restore_error(
+    cls: type[WebchartError], message: str, state: dict[str, object]
+) -> WebchartError:
+    error = cls.__new__(cls)
+    Exception.__init__(error, message)
+    error.__dict__.update(state)
+    return error
+
 
 class DatasetNotFoundError(WebchartError):
     def __init__(self, dataset_id: str):
@@ -78,6 +96,8 @@ class PyramidBuildingError(WebchartError):
             "잠시 뒤 다시 요청한다",
             "PYRAMID_BUILDING",
         )
+        self.dataset_id = dataset_id
+        self.x_column = x_column
 
 
 def webchart_error_to_http(err: WebchartError) -> HTTPException:

@@ -19,6 +19,7 @@ import threading
 import time
 
 from webchart.config import settings
+from webchart.core.concurrency import in_paint_worker
 from webchart.core.errors import PyramidBuildingError
 from webchart.models.dataset import ColumnKind, DatasetMeta, DatasetStatus
 from webchart.services.data.access import get_dataset_meta
@@ -113,6 +114,18 @@ def require_pyramid(meta: DatasetMeta, x_column: str, raw_rows: int, budget: int
     """
     if raw_rows <= budget or auto_pyramid_column(meta) != x_column:
         return
+    if in_paint_worker():
+        # 빌드 예약과 실패 기록은 서버 프로세스에 있다. 서버가 resolve_building_error로 다시 본다.
+        raise PyramidBuildingError(meta.dataset_id, x_column)
+    resolve_building_error(meta, x_column)
+
+
+def resolve_building_error(meta: DatasetMeta, x_column: str) -> None:
+    """피라미드 없이 원본을 예산 넘게 읽어야 할 때의 판단 (서버 프로세스에서).
+
+    이 데이터 버전의 빌드가 실패했으면 그대로 돌아간다 (호출자는 원본으로 그린다).
+    아니면 빌드를 걸고(이미 걸려 있으면 그대로) PyramidBuildingError를 낸다.
+    """
     with _lock:
         if _failed.get((meta.dataset_id, x_column)) == meta.data_version:
             return
