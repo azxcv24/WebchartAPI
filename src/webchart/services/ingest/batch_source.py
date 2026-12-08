@@ -92,7 +92,9 @@ def _json_lines(path: Path) -> BatchSource:
 
 
 def _parquet(path: Path) -> BatchSource:
-    parquet = pq.ParquetFile(path)
+    # pre_buffer=False: pyarrow 26부터 기본값이 True인데, 그러면 iter_batches가 읽은 컬럼 청크를
+    # 끝까지 들고 있어 메모리가 파일 크기만큼 는다 (10억 행 20GB 원본에서 최대 RSS 20GB).
+    parquet = pq.ParquetFile(path, pre_buffer=False)
     schema = parquet.schema_arrow
     index_columns = _pandas_index_columns(schema)
     columns = [name for name in schema.names if name not in index_columns]

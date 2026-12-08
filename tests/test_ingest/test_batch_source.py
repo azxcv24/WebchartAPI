@@ -187,3 +187,20 @@ def test_open_batches_rejects_unknown_format(tmp_path):
 
     with pytest.raises(UnsupportedFormatError):
         open_batches(tmp_path / "data.txt")
+
+
+def test_parquet_sources_are_read_without_pre_buffering(tmp_path, monkeypatch):
+    """pyarrow 26+의 기본 pre_buffer=True는 iter_batches가 파일 전체를 메모리에 쌓는다."""
+    path = tmp_path / "source.parquet"
+    pq.write_table(pa.table({"x": [1.0, 2.0]}), path)
+    opened: list[dict] = []
+    original = pq.ParquetFile
+
+    def recording(*args, **kwargs):
+        opened.append(kwargs)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(batch_source.pq, "ParquetFile", recording)
+    source = open_batches(path)
+    assert sum(batch.num_rows for batch in source.batches) == 2
+    assert opened and all(kwargs.get("pre_buffer") is False for kwargs in opened)

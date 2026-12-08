@@ -93,7 +93,8 @@ def read_sample(dataset_id: str, n: int = 100) -> pd.DataFrame:
     batches: list[pa.RecordBatch] = []
     remaining = n
     for path in files:
-        for batch in pq.ParquetFile(path).iter_batches(batch_size=remaining):
+        # pre_buffer=False: 켜져 있으면 앞 몇 행을 읽으려고 파일 전체를 미리 읽을 수 있다
+        for batch in pq.ParquetFile(path, pre_buffer=False).iter_batches(batch_size=remaining):
             batches.append(batch.slice(0, remaining))
             remaining -= len(batches[-1])
             if remaining <= 0:

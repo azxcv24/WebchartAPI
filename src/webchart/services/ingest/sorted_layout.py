@@ -337,7 +337,9 @@ def _spill_partitions(
     writers: dict[int, pa.ipc.RecordBatchFileWriter] = {}
     try:
         for path in files:
-            for batch in pq.ParquetFile(path).iter_batches(batch_size=SORT_BATCH_ROWS):
+            # pre_buffer=False: 기본값(pyarrow 26+)이면 파일 전체를 메모리에 쌓는다
+            parquet = pq.ParquetFile(path, pre_buffer=False)
+            for batch in parquet.iter_batches(batch_size=SORT_BATCH_ROWS):
                 x = canonical_from_arrow(batch.column(column))
                 part = np.where(np.isnan(x), missing_part, np.searchsorted(bounds, x, "right"))
                 order = np.argsort(part, kind="stable")
