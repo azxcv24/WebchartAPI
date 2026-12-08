@@ -694,6 +694,7 @@ Phase 3 완료 기준 확인 (1억 행, Playwright + Chrome)
   - SFTP: `host_key_alias`로 known_hosts는 원래 이름으로 찾는다.
   - ClickHouse: `server_host_name`으로 TLS 이름을 유지한다. 제한 시간(`connector_timeout`)도 넘긴다.
   - S3 사용자 엔드포인트와 SMB는 라이브러리가 주소를 고정할 수 없어 검사만 한다(README 보안 항목).
+  - → S3·SMB 주소 고정(아래)에서 둘 다 검사한 IP로만 접속하게 했다.
 - FTP 데이터 연결은 PASV 응답의 IP를 믿지 않는다. 전송을 끊은 뒤 QUIT을 보내지 않는다(426 응답이 원래 오류를 덮었다).
 
 **Redis 정리**
@@ -863,10 +864,37 @@ Phase 3 완료 기준 확인 (1억 행, Playwright + Chrome)
 - `v*` 태그를 올리면 `ghcr.io/azxcv24/webchartapi`(amd64, arm64)를 빌드해 올린다 (`release.yml`).
 - `CHANGELOG.md`를 시작했다.
 
+### S3·SMB 주소 고정 (2026-12-08)
+
+검사만 하던 S3 사용자 엔드포인트와 SMB도 가드가 검사한 IP로만 접속한다. 이제 모든 원격 커넥터가
+DNS 리바인딩을 막는다.
+
+**S3 사용자 엔드포인트** → `services/ingest/s3_pinning.py`
+- botocore의 `before-send` 이벤트에서 서명이 끝난 요청을 받아, 검사한 IP로 여는 urllib3 연결 풀로
+  보낸다. botocore의 `URLLib3Session`처럼 본문을 스트리밍하는 `AWSResponse`를 돌려주므로 크기 상한은
+  그대로 받는 동안 끊는다. 연결 오류는 botocore 예외로 바꿔 재시도 기준도 같다.
+- Host 헤더는 원래 이름이다. SigV4 서명에 들어간 값이라 서버가 서명을 그대로 확인한다. https는 SNI와
+  인증서 검사를 원래 이름으로 하고, CA 묶음은 botocore와 같다(`AWS_CA_BUNDLE`).
+- virtual 주소 방식(`bucket.이름`)처럼 엔드포인트와 다른 이름으로 가는 요청은 그 이름도 검사한다.
+  전에는 엔드포인트 이름만 검사했다.
+- 제한 시간(`connector_timeout`)을 넘긴다. AWS 공개 엔드포인트는 전처럼 검사하지 않는다.
+
+**SMB** → `smb.register_pinned_session`
+- 검사한 IP로 smbprotocol 연결을 열고, `hostname_override`로 원래 이름을 인증 대상(SPN `cifs/이름`)으로
+  둔 세션을 만든다. 이 연결을 smbclient가 UNC 이름으로 찾는 키(`이름:포트`)로 요청 전용 캐시에 넣어 두면
+  `open_file`이 이름을 다시 풀지 않는다. UNC와 트리 연결 경로도 원래 이름이다.
+- UNC에 IP를 넣는 방법은 SPN이 `cifs/IP`가 되어 Kerberos가 실패하고 NTLM으로만 인증된다. 그래서 쓰지 않았다.
+  `hostname_override`는 smbprotocol 1.17부터 있어 `[connectors]`의 최소 버전을 올렸다.
+- 읽기 전에 캐시에 고정한 연결만 있는지 확인한다. smbclient가 따로 접속했으면(다른 서버로 가는 DFS
+  참조 등) 받지 않는다. smbclient의 캐시 키 형식이 바뀌어도 이 확인과 통합 테스트가 드러낸다.
+
+**테스트**: `test_egress_pinning.py`에 MinIO(http·https)와 Samba를 더했다. 이름 조회가 가드의 한 번뿐인지,
+MinIO의 서명 확인, 원래 이름의 인증서, SMB 인증 대상 이름을 본다. https용으로 Caddy에 MinIO TLS 앞단(29943)을
+추가했다. 옛 코드에서는 이 테스트들이 이름을 두 번 풀거나(S3·SMB) bucket 이름을 검사하지 않아(virtual) 실패한다.
+
 ### 남은 일
 
 - 새로 띄운 서버의 첫 프레임 지연(위 4). 요청별 시간을 남겨 원인을 본다.
 - 워커 1개의 처리량 상한(초당 약 50프레임). 캐시 적중 타일도 이벤트 루프와 렌더 스레드를 거친다.
 - 정렬 전 스테이징 쓰기(Dask)의 메모리 20GB. 정렬된 원본도 이 단계를 거친다.
-- S3 사용자 엔드포인트와 SMB는 라이브러리 구조상 IP를 고정하지 못한다 (신뢰하는 주소에만 쓴다).
 

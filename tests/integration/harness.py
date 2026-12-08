@@ -39,10 +39,12 @@ SFTP_PORT = 29022
 SMB_PORT = 29445
 CLICKHOUSE_PORT = 29123
 CLICKHOUSE_TLS_PORT = 29843  # Caddy가 TLS를 풀어 ClickHouse로 넘긴다
+S3_TLS_PORT = 29943  # Caddy가 TLS를 풀어 MinIO로 넘긴다
 SERVER_PORTS = {
     "http": HTTP_PORT,
     "https": HTTPS_PORT,
     "minio": S3_PORT,
+    "minio-tls": S3_TLS_PORT,
     "ftp": FTP_PORT,
     "sftp": SFTP_PORT,
     "samba": SMB_PORT,

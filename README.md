@@ -296,9 +296,9 @@ flowchart LR
 - **인증을 켠다.** `WEBCHART_API_KEYS`가 비어 있으면 누구나 업로드·조회·삭제할 수 있고, 세션 ID만 알면 남의 세션도 열 수 있다.
 - **원격 커넥터는 서버가 대신 외부에 접속하는 기능이다.**
   - 사설·루프백·링크로컬 주소는 기본으로 막는다(`BLOCK_PRIVATE_EGRESS`). 내부 MinIO처럼 의도한 경우에만 끈다.
-  - HTTP·FTP·SFTP·ClickHouse는 검사를 통과한 IP로만 접속한다(DNS 리바인딩 방지). S3 사용자 엔드포인트와 SMB는 라이브러리 구조상 접속할 때 DNS를 다시 풀므로 신뢰하는 주소에만 쓴다.
+  - 모든 원격 커넥터(HTTP·FTP·SFTP·S3 사용자 엔드포인트·SMB·ClickHouse)는 검사를 통과한 IP로만 접속한다(DNS 리바인딩 방지). 원래 이름은 Host 헤더, TLS 인증서 검사, SSH 호스트 키, S3 서명, SMB 인증 대상(SPN)에 그대로 쓴다. 사설 CA를 쓰는 https S3 엔드포인트는 `AWS_CA_BUNDLE`로 CA를 지정한다.
   - 받은 양이 `MAX_UPLOAD_SIZE`를 넘는 순간 끊는다. 원격이 알려 주는 크기를 믿지 않는다.
-  - 다른 호스트로 리다이렉트되면 인증 헤더를 보내지 않는다. FTP 데이터 연결은 PASV 응답의 주소가 아니라 접속한 서버로 연다.
+  - 다른 호스트로 리다이렉트되면 인증 헤더를 보내지 않는다. FTP 데이터 연결은 PASV 응답의 주소가 아니라 접속한 서버로 연다. SMB는 가드가 켜져 있으면 다른 서버로 가는 DFS 참조에서 파일을 받지 않는다.
 - **`file://` 인제스트**는 `LOCAL_INGEST_ROOT` 안만 읽는다 (기본 꺼짐).
 - **브라우저 WebSocket**은 헤더를 붙일 수 없어 API 키를 `?api_key=` 쿼리로도 받는다. 프록시·접근 로그에 남을 수 있으니 공개 환경에서는 로그에서 쿼리를 지우거나 수명이 짧은 키를 쓴다.
 - **임베드·타일 URL**의 HMAC 토큰은 키를 바꾸면 무효가 된다. 운영에서는 `EMBED_SECRET`을 따로 지정한다.
@@ -332,7 +332,7 @@ WEBCHART_INTEGRATION=1 pytest tests/integration -q
 docker compose -f docker-compose.integration.yml down -v
 ```
 
-- 서버가 루프백에 있어 테스트는 SSRF 가드를 끄고 돌린다. 가드를 켠 채 검사한 IP로만 접속하는지(Host 헤더, TLS SNI, SSH 호스트 키)는 `test_egress_pinning.py`가 따로 본다.
+- 서버가 루프백에 있어 테스트는 SSRF 가드를 끄고 돌린다. 가드를 켠 채 검사한 IP로만 접속하는지(Host 헤더, TLS SNI, SSH 호스트 키, S3 서명, SMB 인증 대상)는 `test_egress_pinning.py`가 따로 본다.
 - 커넥터를 고치면 이 테스트를 돌린다. CI에서는 `integration` 작업이 돌린다.
 
 ---

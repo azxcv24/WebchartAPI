@@ -135,6 +135,93 @@ async def test_smb_opens_with_private_session_and_read_sharing(monkeypatch, tmp_
     assert calls["open"]["connection_cache"] is calls["reset"]
 
 
+CHECKED_IP = "93.184.216.34"  # 예시용 공인 주소 (실제로 접속하지 않는다)
+
+
+def _fake_smb_modules(log: dict, extra_connection: bool = False) -> dict[str, SimpleNamespace]:
+    """smbclient·smbprotocol 가짜 모듈. 연결·세션 인자와 open_file이 받은 캐시를 기록한다.
+
+    extra_connection이면 open_file이 캐시에 다른 연결을 하나 더 만든다 (smbclient가 이름으로
+    따로 접속한 경우, 예: 다른 서버로 가는 DFS 참조).
+    """
+
+    class Connection:
+        def __init__(self, guid, server_name, port=445, require_signing=True):
+            log["connection"] = {"server_name": server_name, "port": port}
+
+        def connect(self, timeout=60):
+            log["connect_timeout"] = timeout
+
+    class Session:
+        def __init__(self, connection, **kwargs):
+            log["session"] = kwargs
+
+        def connect(self):
+            log["session_connected"] = True
+
+    def open_file(path, connection_cache, **kwargs):
+        log["path"] = path
+        log["cache_keys"] = list(connection_cache)
+        if extra_connection:
+            connection_cache["other.example:445"] = object()
+        return io.BytesIO(b"x,y\n1,2\n3,4\n")
+
+    def reset_connection_cache(fail_on_error=True, connection_cache=None):
+        log["reset_keys"] = list(connection_cache)
+
+    smbclient = SimpleNamespace(
+        ClientConfig=lambda: SimpleNamespace(client_guid="guid", auth_protocol="negotiate"),
+        open_file=open_file,
+        reset_connection_cache=reset_connection_cache,
+    )
+    return {
+        "smbclient": smbclient,
+        "smbprotocol.connection": SimpleNamespace(Connection=Connection),
+        "smbprotocol.session": SimpleNamespace(Session=Session),
+    }
+
+
+async def _smb_ingest_with_checked_address(monkeypatch, tmp_data_dir, modules):
+    monkeypatch.setattr(smb, "require_lib", lambda module_name, extra: modules[module_name])
+    monkeypatch.setattr(smb, "guard_egress_host", lambda host: CHECKED_IP)
+    spec = RemoteSourceSpec(
+        protocol="smb",
+        uri="smb://files.example/share/data.csv",
+        credentials={"username": "user", "password": "secret"},
+    )
+    return await SmbIngestBackend().ingest_to_parquet(spec, tmp_data_dir / "datasets" / "ds")
+
+
+async def test_smb_connects_to_checked_address_under_original_name(monkeypatch, tmp_data_dir):
+    """TCP는 검사한 IP로 열고, 인증 대상 이름(SPN)과 UNC 경로는 원래 이름을 쓴다.
+
+    고정한 연결은 smbclient가 UNC 이름으로 찾는 키("이름:포트")로 이 요청 전용 캐시에 넣는다.
+    """
+    log: dict = {}
+
+    meta = await _smb_ingest_with_checked_address(monkeypatch, tmp_data_dir, _fake_smb_modules(log))
+
+    assert meta.row_count == 2
+    assert log["connection"] == {"server_name": CHECKED_IP, "port": 445}
+    assert log["session"]["hostname_override"] == "files.example"
+    assert (log["session"]["username"], log["session"]["password"]) == ("user", "secret")
+    assert log["path"] == r"\\files.example\share\data.csv"
+    assert log["cache_keys"] == ["files.example:445"]
+    assert log["reset_keys"] == ["files.example:445"]  # 끝나면 이 요청의 연결을 닫는다
+
+
+async def test_smb_refuses_connection_outside_checked_address(monkeypatch, tmp_data_dir):
+    """smbclient가 고정한 연결 말고 다른 연결을 만들면 읽지 않고 거부한다."""
+    log: dict = {}
+    modules = _fake_smb_modules(log, extra_connection=True)
+
+    with pytest.raises(ConnectorError, match="outside the checked address"):
+        await _smb_ingest_with_checked_address(monkeypatch, tmp_data_dir, modules)
+
+    assert sorted(log["reset_keys"]) == ["files.example:445", "other.example:445"]
+    assert list((tmp_data_dir / "uploads").iterdir()) == []
+
+
 @pytest.mark.parametrize(
     "backend_cls, scheme",
     [

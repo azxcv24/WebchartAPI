@@ -108,6 +108,18 @@
               ]
             }
           ]
+        },
+        "s3_tls": {
+          "listen": [":9443"],
+          "automatic_https": {"disable": true},
+          "tls_connection_policies": [{"match": {"sni": ["webchart-it.invalid"]}}],
+          "routes": [
+            {
+              "handle": [
+                {"handler": "reverse_proxy", "upstreams": [{"dial": "minio:9000"}]}
+              ]
+            }
+          ]
         }
       }
     },

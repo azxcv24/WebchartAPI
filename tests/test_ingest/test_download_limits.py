@@ -326,3 +326,28 @@ async def test_s3_cuts_off_body_larger_than_content_length(monkeypatch, small_li
     with pytest.raises(FileTooLargeError):
         await s3.S3IngestBackend().ingest_to_parquet(spec, settings.data_dir / "datasets" / "s3")
     assert not (settings.data_dir / "uploads" / "s3.csv").exists()
+
+
+async def test_s3_endpoint_connects_to_checked_address_only(csv_server, fake_dns, monkeypatch):
+    """사용자 엔드포인트는 가드에서 한 번만 풀고 그 IP로 접속한다. Host는 서명한 원래 이름이다.
+
+    실제 MinIO로 서명까지 확인하는 테스트는 tests/integration/test_egress_pinning.py에 있다.
+    """
+    pytest.importorskip("boto3")  # 선택 의존성 ([connectors])
+    port, seen_hosts = csv_server
+    fake_dns.table["minio.example"] = ["127.0.0.1"]
+    monkeypatch.setattr(common, "_is_blocked_ip", lambda ip: False)  # 테스트 서버가 루프백이라
+
+    spec = RemoteSourceSpec(
+        protocol="s3",
+        uri="s3://bucket/data.csv",
+        credentials={"access_key": "AK", "secret_key": "SK"},
+        options={"endpoint_url": f"http://minio.example:{port}"},
+    )
+    meta = await s3.S3IngestBackend().ingest_to_parquet(
+        spec, settings.data_dir / "datasets" / "s3-pinned"
+    )
+
+    assert meta.row_count == 200
+    assert fake_dns.lookups["minio.example"] == 1  # botocore가 다시 풀지 않았다
+    assert seen_hosts == [f"minio.example:{port}"]

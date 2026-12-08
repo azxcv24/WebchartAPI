@@ -48,7 +48,7 @@ connectors = [
     "aiobotocore>=2.12",
     "aioftp>=0.22",
     "asyncssh>=2.14",
-    "smbprotocol>=1.13",
+    "smbprotocol>=1.17",  # Session(hostname_override=): IP로 접속하고 SPN은 이름으로
     "clickhouse-connect>=0.7",
 ]
 dev = [

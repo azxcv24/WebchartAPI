@@ -92,7 +92,8 @@ services:
       timeout: 5s
       retries: 60
 
-  # 정적 파일(HTTP 29080, HTTPS 29443)과 ClickHouse TLS 앞단(29843). 설정은 servers/caddy.json
+  # 정적 파일(HTTP 29080, HTTPS 29443)과 ClickHouse·MinIO TLS 앞단(29843, 29943).
+  # 설정은 servers/caddy.json. 앞단은 Host 헤더를 그대로 넘긴다 (S3 서명이 Host를 포함한다).
   http:
     image: caddy:2.11.9-alpine
     command: ["caddy", "run", "--config", "/etc/caddy/caddy.json"]
@@ -100,6 +101,7 @@ services:
       - "127.0.0.1:29080:80"
       - "127.0.0.1:29443:443"
       - "127.0.0.1:29843:8443"
+      - "127.0.0.1:29943:9443"
     volumes:
       - ./tests/integration/servers/caddy.json:/etc/caddy/caddy.json:ro
       - ./tests/integration/fixtures:/srv:ro

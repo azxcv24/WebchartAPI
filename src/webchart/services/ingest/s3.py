@@ -7,11 +7,15 @@ path-style 주소 방식이 자동으로 선택된다.
 URI:     s3://bucket/key/path.parquet   (또는 minio://bucket/key)
 creds:   access_key, secret_key, [session_token]
 options: endpoint_url, region, addressing_style ('path'|'virtual'|'auto')
+
+사용자 지정 엔드포인트는 SSRF 가드가 검사한 IP로만 접속한다 (s3_pinning.PinnedEndpointSender).
+SigV4 서명과 Host 헤더, TLS 이름은 원래 엔드포인트 이름 그대로다.
 """
 
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
+from webchart.config import settings
 from webchart.core.concurrency import run_in_thread
 from webchart.core.errors import ConnectorError, WebchartError
 from webchart.models.dataset import DatasetMeta, RemoteSourceSpec
@@ -71,6 +75,8 @@ class S3IngestBackend:
         kwargs["config"] = Config(
             signature_version="s3v4",
             s3={"addressing_style": addressing},
+            connect_timeout=settings.connector_timeout,
+            read_timeout=settings.connector_timeout,
         )
         return boto3.client(**kwargs)
 
@@ -79,29 +85,41 @@ class S3IngestBackend:
         suffix = validate_remote_format(spec.uri)
         temp_path = temp_download_path(dataset_id, suffix)
 
-        # 실제로 접속할 호스트만 검사한다. 사용자 지정 엔드포인트(MinIO)는 임의 주소일 수
-        # 있어 검사하고, 없으면 AWS S3 공개 엔드포인트라 검사하지 않는다.
-        # boto3는 접속 주소를 고정할 수 없어 DNS 리바인딩까지는 막지 못한다 (README 참고).
+        # 사용자 지정 엔드포인트(MinIO)는 임의 주소일 수 있어 검사하고, 검사한 IP로만 접속한다.
+        # 없으면 AWS S3 공개 엔드포인트라 검사하지 않는다.
         endpoint = spec.options.get("endpoint_url")
+        checked_addresses: dict[str, str] = {}
         if endpoint:
-            guard_egress_host(urlparse(endpoint).hostname)
+            endpoint_host = urlparse(endpoint).hostname or ""
+            checked_addresses[endpoint_host] = guard_egress_host(endpoint_host)
 
         def _download() -> None:
             bucket, key = self._parse(spec.uri)
             client = self._client(spec)
+            sender = None
+            if endpoint:
+                from webchart.services.ingest.s3_pinning import PinnedEndpointSender
+
+                sender = PinnedEndpointSender(client.meta.config, checked_addresses)
+                client.meta.events.register("before-send.s3", sender)
             try:
                 # 내려받기 전에 ContentLength로 너무 큰 객체를 거부하고, 받는 동안에도
                 # 실제로 받은 양으로 다시 끊는다 (그 사이 객체가 바뀌어도 상한을 지킨다).
+                # 본문은 도중에 끊어도 연결이 남지 않게 with로 닫는다.
                 obj = client.get_object(Bucket=bucket, Key=key)
-                enforce_size(int(obj.get("ContentLength", 0)), suffix)
-                with CappedDownload(temp_path, suffix) as out:
-                    out.copy_from(obj["Body"])
+                with obj["Body"] as body:
+                    enforce_size(int(obj.get("ContentLength", 0)), suffix)
+                    with CappedDownload(temp_path, suffix) as out:
+                        out.copy_from(body)
             except WebchartError:
                 temp_path.unlink(missing_ok=True)
                 raise
             except Exception as e:
                 temp_path.unlink(missing_ok=True)
                 raise ConnectorError(f"S3 download failed for {spec.uri}: {e}") from e
+            finally:
+                if sender is not None:
+                    sender.close()
 
         await run_in_thread(_download)
         # convert_to_parquet은 끝나면 temp_path를 스스로 지운다.
