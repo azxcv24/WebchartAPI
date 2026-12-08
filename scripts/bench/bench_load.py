@@ -6,7 +6,10 @@
 - 절반은 프레임 뒤에 호버를 보내 원본 값 응답을 기다린다
 
 측정
-- 프레임 지연: viewport를 보낸 때부터 frame_end를 받을 때까지 (타일 전부 포함)
+- 프레임 지연: viewport를 보낸 때부터 frame_end를 받을 때까지 (프리페치 타일 포함).
+  클라이언트별 첫 프레임과 가장 느린 프레임(시작 후 몇 초에 보냈는지)도 따로 낸다.
+- 보이는 타일 지연: viewport를 보낸 때부터 화면에 보이는 타일이 모두 올 때까지
+  (사용자가 기다리는 시간. 프리페치 타일은 그 뒤에 온다)
 - 호버 지연: hover를 보낸 때부터 crosshair를 받을 때까지
 - 초당 프레임, 서버 캐시 적중률, 오류 코드별 수
 - 서버 메모리: --server-pid를 주면 그 프로세스와 자식 전체의 RSS를 1초마다 재서
@@ -22,6 +25,7 @@ import asyncio
 import json
 import os
 import random
+import struct
 import time
 from collections import Counter
 from dataclasses import dataclass, field
@@ -32,12 +36,19 @@ import numpy as np
 import websockets
 
 WIDTH_PX, HEIGHT_PX = 1200, 600
+# 바이너리 타일 헤더 (webchart.models.ws_messages.TILE_HEADER_FORMAT과 같다):
+# magic, version, req_id, zoom, index, dpr, format
+TILE_HEADER = struct.Struct(">BBIBIBB")
 MAX_ZOOM_STEPS = 18  # 전체 화면에서 2^18배까지 줌인한다
 
 
 @dataclass
 class Stats:
+    started: float = field(default_factory=time.monotonic)
     frame_ms: list[float] = field(default_factory=list)
+    visible_ms: list[float] = field(default_factory=list)
+    first_frame_ms: list[float] = field(default_factory=list)
+    slowest: list[tuple[float, float, str]] = field(default_factory=list)  # (ms, 보낸 시각 s, 종류)
     hover_ms: list[float] = field(default_factory=list)
     tiles: int = 0
     cached: int = 0
@@ -88,14 +99,20 @@ async def run_client(
                     }
                 )  # fmt: skip
             )
-            outcome = await _wait_for(socket, req_id, ("frame_end", "error"), stats)
+            outcome, visible_at = await _receive_frame(socket, req_id, stats)
             if outcome is None:
                 break
             if outcome["type"] == "error":
                 stats.errors[outcome["code"]] += 1
                 await asyncio.sleep(1.0)
                 continue
-            stats.frame_ms.append((time.monotonic() - sent_at) * 1000)
+            frame_ms = (time.monotonic() - sent_at) * 1000
+            stats.frame_ms.append(frame_ms)
+            if visible_at is not None:
+                stats.visible_ms.append((visible_at - sent_at) * 1000)
+            if req_id == 1:
+                stats.first_frame_ms.append(frame_ms)
+            stats.slowest.append((frame_ms, sent_at - stats.started, "frame"))
             stats.inexact_frames += not outcome["exact"]
 
             if rng.random() < 0.5:
@@ -107,12 +124,45 @@ async def run_client(
                 await socket.send(json.dumps(hover))
                 reply = await _wait_for(socket, req_id, ("crosshair", "error"), stats)
                 if reply is not None and reply["type"] == "crosshair":
-                    stats.hover_ms.append((time.monotonic() - sent_at) * 1000)
+                    hover_ms = (time.monotonic() - sent_at) * 1000
+                    stats.hover_ms.append(hover_ms)
+                    stats.slowest.append((hover_ms, sent_at - stats.started, "hover"))
                 elif reply is not None:
                     stats.errors[reply["code"]] += 1
 
             start, end, target = _next_view(rng, domain, start, end, target)
             await asyncio.sleep(rng.uniform(args.think_min, args.think_max))
+
+
+async def _receive_frame(socket, req_id: int, stats: Stats) -> tuple[dict | None, float | None]:
+    """viewport 응답을 frame_end(또는 error)까지 받는다. 보이는 타일이 모두 온 시각도 낸다."""
+    visible: set[tuple[int, int]] | None = None
+    visible_at: float | None = None
+    while True:
+        try:
+            message = await asyncio.wait_for(socket.recv(), timeout=120)
+        except (TimeoutError, websockets.ConnectionClosed) as error:
+            stats.errors[type(error).__name__] += 1
+            return None, None
+        if isinstance(message, bytes):
+            if visible is not None and len(message) >= TILE_HEADER.size:
+                _, _, tile_req, zoom, index, _, _ = TILE_HEADER.unpack_from(message)
+                if tile_req == req_id and (zoom, index) in visible:
+                    visible.discard((zoom, index))
+                    if not visible:
+                        visible_at = time.monotonic()
+            continue
+        payload = json.loads(message)
+        kind = payload.get("type")
+        if kind == "frame_begin" and payload.get("req_id") == req_id:
+            visible = {(t["zoom"], t["index"]) for t in payload["tiles"] if t["visible"]}
+            if not visible:
+                visible_at = time.monotonic()
+        if kind == "frame_end":
+            stats.tiles += payload["sent"]
+            stats.cached += payload["cached"]
+        if kind in ("frame_end", "error") and payload.get("req_id") == req_id:
+            return payload, visible_at
 
 
 async def _wait_for(socket, req_id: int, kinds: tuple[str, ...], stats: Stats) -> dict | None:
@@ -207,7 +257,7 @@ async def main_async(args: argparse.Namespace) -> None:
 
     stats = Stats()
     memory: list[tuple[float, float, float]] = []
-    started = time.monotonic()
+    started = stats.started
     stop = started + args.duration
     tasks = [run_client(i, args, domain, stats, stop) for i in range(args.clients)]
     if args.server_pid:
@@ -230,8 +280,14 @@ def print_report(args, meta, stats: Stats, memory, elapsed: float) -> None:
     for q in (50, 95, 99):
         print(f"| 프레임 지연 p{q} | {percentile(stats.frame_ms, q):,.0f} ms |")
     print(f"| 프레임 지연 최대 | {max(stats.frame_ms, default=float('nan')):,.0f} ms |")
-    print(f"| 호버 지연 p50 / p95 | {percentile(stats.hover_ms, 50):,.0f} / "
-          f"{percentile(stats.hover_ms, 95):,.0f} ms |")  # fmt: skip
+    print(f"| 보이는 타일 지연 p50 / p95 / p99 | {percentile(stats.visible_ms, 50):,.0f} / "
+          f"{percentile(stats.visible_ms, 95):,.0f} / "
+          f"{percentile(stats.visible_ms, 99):,.0f} ms |")  # fmt: skip
+    print(f"| 첫 프레임 p50 / 최대 | {percentile(stats.first_frame_ms, 50):,.0f} / "
+          f"{max(stats.first_frame_ms, default=float('nan')):,.0f} ms |")  # fmt: skip
+    print(f"| 호버 지연 p50 / p95 / 최대 | {percentile(stats.hover_ms, 50):,.0f} / "
+          f"{percentile(stats.hover_ms, 95):,.0f} / "
+          f"{max(stats.hover_ms, default=float('nan')):,.0f} ms |")  # fmt: skip
     hit = stats.cached / stats.tiles if stats.tiles else 0.0
     print(f"| 타일 | {stats.tiles:,} (캐시 {hit:.0%}) |")
     print(f"| exact가 아닌 프레임 | {stats.inexact_frames} |")
@@ -241,6 +297,10 @@ def print_report(args, meta, stats: Stats, memory, elapsed: float) -> None:
             values = [sample[column] for sample in memory]
             print(f"| 서버 {label} 시작 / 최대 / 끝 | {values[0]:,.0f} / {max(values):,.0f} / "
                   f"{values[-1]:,.0f} MB |")  # fmt: skip
+    slowest = sorted(stats.slowest, reverse=True)[:5]
+    if slowest:
+        listed = ", ".join(f"{kind} {ms:,.0f}ms @{at:.1f}s" for ms, at, kind in slowest)
+        print(f"\n가장 느린 응답 5개 (보낸 시각은 시작 후 초): {listed}")
 
 
 def main() -> None:
