@@ -34,4 +34,3 @@ def setup_logging(debug: bool = False) -> None:
 
     # 로그가 많은 라이브러리는 WARNING 이상만 남긴다.
     logging.getLogger("matplotlib").setLevel(logging.WARNING)
-    logging.getLogger("dask").setLevel(logging.WARNING)

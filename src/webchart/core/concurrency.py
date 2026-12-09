@@ -163,13 +163,17 @@ def _init_paint_worker(server_settings: dict[str, Any]) -> None:
 
 
 def apply_server_settings(server_settings: dict[str, Any]) -> None:
-    """자식 프로세스(그리기·피라미드 빌드)가 서버 프로세스와 같은 설정을 쓰게 한다.
+    """자식 프로세스(그리기·피라미드 빌드)가 서버 프로세스와 같은 설정과 로깅을 쓰게 한다.
 
     자식은 data_dir 등 설정으로 파일을 읽고 쓴다. spawn이라 환경 변수에서 설정을 새로
     읽는데, 서버가 실행 중에 바꾼 값(테스트의 임시 data_dir 등)과 달라지지 않게 덮어쓴다.
+    로깅도 서버와 같은 형식으로 stdout에 낸다 (설정하지 않으면 INFO 로그가 사라진다).
     """
+    from webchart.core.logging import setup_logging
+
     for name, value in server_settings.items():
         setattr(settings, name, value)
+    setup_logging(settings.debug)
 
 
 def in_paint_worker() -> bool:
