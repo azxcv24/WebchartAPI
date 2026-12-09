@@ -66,10 +66,16 @@ plan(application/windows.py: 피라미드 | 원본 | 피라미드 재묶기) →
 x범위를 지정하지 않은 정적 렌더는 자동 범위를 피라미드 최상세 경계에 1px 미만으로 맞춰(snap_auto_view)
 원본 없이 정확하다.
 
-### 피라미드 자동 빌드
-행이 `pyramid_auto_min_rows`(500만) 이상이면 인제스트 뒤 정렬 컬럼 피라미드를 백그라운드로 만든다
-(application/pyramid_jobs.py). 피라미드 없이 원본을 예산 넘게 읽어야 하는 요청은 `PyramidBuildingError`
+### 피라미드 자동 빌드와 빌드 중 스트리밍
+행이 `pyramid_auto_min_rows`(500만) 이상이면 인제스트 뒤 정렬 컬럼 피라미드를 별도 프로세스에서 만든다
+(application/pyramid_jobs.py, `pyramid_build_process`). 빌드는 점진적이다: 원본이 x로 정렬되어 있어 왼쪽부터
+완성되고, 완성된 버킷 수를 레벨마다 `progress.npy`에 적는다(데이터 먼저). 빌드 중인 피라미드는
+`meta.pyramid_builds`에 있다가 끝나면 `pyramids`로 옮긴다.
+타일은 빌드 중에도 그린다: 완성 구간 안은 정확(캐시), 걸치면 원본(예산 안) 또는 부분 타일(`is_partial`, 캐시 안 함).
+WS는 `frame_end(partial, progress)` 뒤 빌드가 진행되는 대로 부분 타일을 다시 보낸다.
+빌드가 아직 시작 전이거나 정적 이미지·밀도 레이어처럼 부분을 못 쓰는 요청은 `PyramidBuildingError`
 (503 + Retry-After, WS error `PYRAMID_BUILDING`)로 돌려보낸다. 빌드가 실패한 데이터 버전은 막지 않는다.
+엔진 원칙: 메모리는 데이터 크기에 비례하지 않게, 느린 일은 기다리게 하지 말고 완성된 만큼 흘려보낸다.
 
 ### y범위
 한 프레임의 모든 타일은 축(y, y2)별 y범위 하나를 공유한다(캐시 키 포함). 정책: global / viewport / fixed.
