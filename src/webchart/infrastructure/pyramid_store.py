@@ -17,6 +17,7 @@
 
 import logging
 import math
+import os
 import shutil
 import threading
 import time
@@ -571,9 +572,16 @@ def _search(rows: IntArray, boundary: int, step: int) -> int | None:
 # 가리키는 일이 없고, 실시간 추가는 같은 파일을 고치므로 공유 매핑인 열어 둔 배열에서도 바뀐
 # 값이 보인다. 이전에는 inode를 보려고 접근마다 stat을 불렀다. 타일 하나에 수십 번이고
 # 시스템 콜마다 GIL을 놓았다 다시 잡느라, 렌더 스레드가 많을 때 스레드 시간의 23%가 여기였다.
+#
+# 열린 매핑은 파일을 지워도 디스크 공간을 붙잡는다. 데이터셋을 지우거나 피라미드를 다시 만들면
+# 그 파일을 매핑한 프로세스(그리기 프로세스 여럿, 피라미드 빌드)는 지운 쪽이 직접 정리할 수 없다.
+# 그래서 프로세스마다 데몬 스레드가 ARRAY_SWEEP_INTERVAL_S마다 지워진 파일의 항목을 버린다
+# (drop_missing_arrays). 프로세스가 쉬고 있어도 공간이 돌아온다.
 _MAX_OPEN_ARRAYS = 4096
 _open_arrays: OrderedDict[str, npt.NDArray[Any]] = OrderedDict()
 _open_arrays_lock = threading.Lock()
+ARRAY_SWEEP_INTERVAL_S = 30.0
+_sweeper: threading.Thread | None = None
 
 
 def open_array(path: Path) -> npt.NDArray[Any]:
@@ -589,7 +597,53 @@ def open_array(path: Path) -> npt.NDArray[Any]:
         _open_arrays[key] = values
         while len(_open_arrays) > _MAX_OPEN_ARRAYS:
             _open_arrays.popitem(last=False)
+        _start_sweeper()
     return values
+
+
+def drop_missing_arrays() -> int:
+    """지워진 파일을 가리키는 캐시 항목을 버린다 (매핑을 풀어 디스크 공간을 돌려준다).
+
+    지금 그리는 중인 타일이 붙잡은 배열은 그 타일이 끝나면 풀린다. 버린 항목 수를 돌려준다.
+    """
+    with _open_arrays_lock:
+        paths = list(_open_arrays)
+    gone = [path for path in paths if not os.path.exists(path)]
+    with _open_arrays_lock:
+        for path in gone:
+            _open_arrays.pop(path, None)
+    return len(gone)
+
+
+def forget_arrays(prefix: Path) -> int:
+    """prefix 아래 파일의 캐시 항목을 버린다 (데이터셋을 지울 때 이 프로세스에서 바로)."""
+    root = str(prefix)
+    with _open_arrays_lock:
+        doomed = [path for path in _open_arrays if path.startswith(root)]
+        for path in doomed:
+            del _open_arrays[path]
+    return len(doomed)
+
+
+def _start_sweeper() -> None:
+    """이 프로세스의 청소 스레드를 한 번 띄운다 (_open_arrays_lock을 잡고 부른다)."""
+    global _sweeper
+    if _sweeper is not None and _sweeper.is_alive():
+        return
+
+    def sweep_forever() -> None:
+        while True:
+            time.sleep(ARRAY_SWEEP_INTERVAL_S)
+            try:
+                dropped = drop_missing_arrays()
+            except Exception:  # 청소 실패는 다음 차례에 다시 한다
+                logger.exception("지운 피라미드 파일의 매핑을 풀지 못했다")
+                continue
+            if dropped:
+                logger.info(f"지운 피라미드 파일 {dropped}개의 매핑을 풀었다")
+
+    _sweeper = threading.Thread(target=sweep_forever, name="pyramid-array-sweeper", daemon=True)
+    _sweeper.start()
 
 
 def remove_old_storage(pyramid_dir: Path, keep: str) -> None:

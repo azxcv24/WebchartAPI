@@ -15,6 +15,7 @@ import pyarrow.parquet as pq
 
 from webchart.config import settings
 from webchart.core.errors import DatasetNotFoundError
+from webchart.infrastructure.pyramid_store import forget_arrays
 from webchart.infrastructure.raw_store import (
     RawStore,
     data_files,
@@ -128,11 +129,15 @@ def list_datasets(limit: int = 100, offset: int = 0) -> list[DatasetMeta]:
 
 
 def delete_dataset(dataset_id: str) -> None:
-    """데이터셋 디렉터리를 지운다. 캐시된 원본 저장소 인스턴스도 버린다."""
+    """데이터셋 디렉터리를 지운다. 캐시된 원본 저장소와 피라미드 배열 매핑도 버린다.
+
+    그리기 프로세스들의 매핑은 각 프로세스의 청소 스레드가 곧 푼다 (pyramid_store).
+    """
     import shutil
 
     ds_dir = _dataset_dir(dataset_id)
     if not ds_dir.exists():
         raise DatasetNotFoundError(dataset_id)
     forget_dataset(dataset_id)
+    forget_arrays(ds_dir)
     shutil.rmtree(ds_dir)

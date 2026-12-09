@@ -121,3 +121,22 @@ def test_rejects_non_axis_x_column(tmp_data_dir):
 )
 def test_choose_max_level(rows, series, budget, expected):
     assert choose_max_level(rows, series, max_level=24, max_bytes=budget) == expected
+
+
+def test_deleted_files_release_their_cached_mappings(tmp_path):
+    """지운 피라미드 파일의 매핑을 캐시에서 버린다 (그래야 디스크 공간이 돌아온다)."""
+    from webchart.infrastructure import pyramid_store
+
+    kept, deleted = tmp_path / "kept" / "a.npy", tmp_path / "gone" / "b.npy"
+    for path in (kept, deleted):
+        path.parent.mkdir()
+        np.save(path, np.arange(4))
+        pyramid_store.open_array(path)
+    deleted.unlink()
+
+    assert pyramid_store.drop_missing_arrays() == 1
+    assert str(kept) in pyramid_store._open_arrays
+    assert str(deleted) not in pyramid_store._open_arrays
+    assert pyramid_store.forget_arrays(tmp_path / "kept") == 1
+    assert str(kept) not in pyramid_store._open_arrays
+    assert pyramid_store._sweeper is not None and pyramid_store._sweeper.is_alive()
