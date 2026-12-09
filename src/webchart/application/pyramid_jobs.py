@@ -15,11 +15,13 @@
 """
 
 import logging
+import multiprocessing
 import threading
 import time
+from concurrent.futures import ProcessPoolExecutor
 
 from webchart.config import settings
-from webchart.core.concurrency import in_paint_worker
+from webchart.core.concurrency import apply_server_settings, in_paint_worker
 from webchart.core.errors import PyramidBuildingError
 from webchart.models.dataset import ColumnKind, DatasetMeta, DatasetStatus
 from webchart.services.data.access import get_dataset_meta
@@ -120,6 +122,32 @@ def require_pyramid(meta: DatasetMeta, x_column: str, raw_rows: int, budget: int
     resolve_building_error(meta, x_column)
 
 
+def _build_in_subprocess(
+    dataset_id: str, x_column: str, columns: list[str] | None, *, skip_if_fresh: bool
+) -> None:
+    """피라미드를 별도 프로세스에서 만들고 끝날 때까지 기다린다 (이 스레드만 기다린다).
+
+    빌드의 numpy 계산이 서버 프로세스의 GIL을 오래 잡지 않게 한다. 빌드 중에도 WS 프레임이
+    완성 구간을 스트리밍한다. 잠금(exclusive_update)은 파일 락이라 프로세스를 넘어 지켜진다.
+    """
+    context = multiprocessing.get_context("spawn")
+    with ProcessPoolExecutor(
+        max_workers=1,
+        mp_context=context,
+        initializer=apply_server_settings,
+        initargs=(settings.model_dump(),),
+    ) as pool:
+        pool.submit(_build_entry, dataset_id, x_column, columns, skip_if_fresh).result()
+
+
+def _build_entry(
+    dataset_id: str, x_column: str, columns: list[str] | None, skip_if_fresh: bool
+) -> None:
+    from webchart.application.pyramids import build_pyramid
+
+    build_pyramid(dataset_id, x_column, columns, skip_if_fresh=skip_if_fresh)
+
+
 def resolve_building_error(meta: DatasetMeta, x_column: str) -> None:
     """피라미드 없이 원본을 예산 넘게 읽어야 할 때의 판단 (서버 프로세스에서).
 
@@ -139,7 +167,10 @@ def _run(key: tuple[str, str], columns: list[str] | None, rebuild: bool) -> None
     dataset_id, x_column = key
     try:
         with _build_slot:
-            build_pyramid(dataset_id, x_column, columns, skip_if_fresh=not rebuild)
+            if settings.pyramid_build_process:
+                _build_in_subprocess(dataset_id, x_column, columns, skip_if_fresh=not rebuild)
+            else:
+                build_pyramid(dataset_id, x_column, columns, skip_if_fresh=not rebuild)
         with _lock:
             _failed.pop(key, None)
     except Exception as error:

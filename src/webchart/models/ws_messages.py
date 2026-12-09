@@ -96,12 +96,21 @@ class FrameBegin(BaseModel):
 
 
 class FrameEnd(BaseModel):
+    """프레임의 타일을 다 보냈다.
+
+    partial이면 피라미드를 만드는 중이라 일부 타일은 완성 구간까지만 그렸다. 서버가 빌드가
+    진행되는 대로 그 타일을 같은 req_id로 다시 보내고, 그때마다 frame_end를 또 보낸다.
+    partial이 거짓인 frame_end가 그 프레임의 마지막이다. progress는 빌드 진행률(0..1)이다.
+    """
+
     type: Literal["frame_end"] = "frame_end"
     req_id: ReqId
     sent: int
     cached: int
     exact: bool
     elapsed_ms: float
+    partial: bool = False
+    progress: float | None = None
 
 
 class CrosshairValue(BaseModel):

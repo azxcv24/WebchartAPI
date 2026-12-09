@@ -38,8 +38,12 @@ def fake_redis(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def paint_in_threads(monkeypatch):
-    """테스트는 그리기 프로세스 풀 없이 렌더 스레드에서 그린다 (프로세스 기동 비용 회피)."""
+    """테스트는 그리기 프로세스 풀 없이 렌더 스레드에서 그린다 (프로세스 기동 비용 회피).
+
+    피라미드 빌드도 서버 프로세스의 스레드에서 한다 (테스트가 빌드 함수를 바꿔 끼울 수 있게).
+    """
     monkeypatch.setattr(settings, "paint_processes", 0)
+    monkeypatch.setattr(settings, "pyramid_build_process", False)
 
 
 @pytest.fixture(autouse=True)

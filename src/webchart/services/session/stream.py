@@ -36,7 +36,7 @@ from webchart.application.tiles import (
     default_tile_renderer,
     plan_frame,
 )
-from webchart.application.windows import lattice_for
+from webchart.application.windows import lattice_for, pyramid_build_progress
 from webchart.config import settings
 from webchart.core.concurrency import run_interactive
 from webchart.core.errors import PyramidBuildingError, WebchartError
@@ -251,6 +251,7 @@ async def _stream_frame(connection: Connection, request: ViewportRequest) -> Non
 
         sent = cached = 0
         exact = True
+        partial: dict[TileAddress, int] = {}  # 부분 타일 → 다시 그릴 때의 우선순위
         for batch in (plan.visible, plan.prefetch):  # 보이는 타일 먼저
             priority = PRIORITY_VISIBLE if batch is plan.visible else PRIORITY_PREFETCH
             pending = [
@@ -263,6 +264,8 @@ async def _stream_frame(connection: Connection, request: ViewportRequest) -> Non
                     sent += 1
                     cached += tile.source == "cache"
                     exact &= tile.is_exact
+                    if tile.is_partial:
+                        partial[tile.tile] = priority
                     if sent == 1:
                         timing.mark("first_tile")
             finally:
@@ -272,14 +275,18 @@ async def _stream_frame(connection: Connection, request: ViewportRequest) -> Non
                 timing.mark("visible")
 
         elapsed_ms = (time.perf_counter() - started) * 1000
+        progress = await _build_progress(connection) if partial else None
         await connection.send_json(FrameEnd(req_id=request.req_id, sent=sent, cached=cached,
-                                            exact=exact, elapsed_ms=elapsed_ms))  # fmt: skip
+                                            exact=exact, elapsed_ms=elapsed_ms,
+                                            partial=bool(partial), progress=progress))  # fmt: skip
         metrics.observe(_FRAME, _FRAME_HELP, elapsed_ms / 1000)
         if 0 < settings.slow_frame_log_ms <= elapsed_ms:
             logger.warning(
                 f"느린 프레임 {elapsed_ms:.0f}ms ({timing.describe()}): 타일 {sent}장"
                 f"(캐시 {cached}), zoom={zoom}, session={connection.session_id}"
             )
+        if partial:
+            await _stream_partial_tiles(connection, request, plan, partial, progress, started)
     except asyncio.CancelledError:
         raise  # 새 viewport가 이 프레임을 대체했다
     except PyramidBuildingError as error:
@@ -293,6 +300,57 @@ async def _stream_frame(connection: Connection, request: ViewportRequest) -> Non
             ErrorMessage(req_id=request.req_id, code="RENDER_ERROR", message=str(error))
         )
 
+
+async def _stream_partial_tiles(
+    connection: Connection,
+    request: ViewportRequest,
+    plan: FramePlan,
+    partial: dict[TileAddress, int],
+    progress: float | None,
+    started: float,
+) -> None:
+    """피라미드 빌드가 진행되는 대로 부분 타일을 다시 그려 보낸다 (차트 스트리밍).
+
+    원본은 x 순서로 저장되어 있어 빌드의 완성 구간이 왼쪽부터 늘어난다. 진행률이 바뀔 때마다
+    아직 부분인 타일만 다시 그리고 frame_end(partial)를 보낸다. 빌드가 끝나 모든 타일이 완성되면
+    partial=false인 frame_end로 끝난다. 새 viewport가 오면 이 프레임 작업째 취소된다.
+    """
+    while partial:
+        await asyncio.sleep(PARTIAL_REFRESH_S)
+        # 빌드가 끝났으면 메타데이터에 다 만든 피라미드가 들어 있다
+        connection.meta = await run_interactive(get_dataset_meta, connection.meta.dataset_id)
+        now = await _build_progress(connection)
+        if now is not None and progress is not None and now <= progress:
+            continue  # 완성 구간이 아직 그대로다
+        progress = now
+        rendered = await asyncio.gather(
+            *(_render(connection, plan, tile, priority) for tile, priority in partial.items())
+        )
+        for tile in rendered:
+            await connection.send_bytes(_tile_frame(request.req_id, tile))
+        partial = {tile.tile: partial[tile.tile] for tile in rendered if tile.is_partial}
+        await connection.send_json(
+            FrameEnd(
+                req_id=request.req_id,
+                sent=len(rendered),
+                cached=sum(tile.source == "cache" for tile in rendered),
+                exact=all(tile.is_exact for tile in rendered),
+                elapsed_ms=(time.perf_counter() - started) * 1000,
+                partial=bool(partial),
+                progress=progress if partial else None,
+            )
+        )
+
+
+async def _build_progress(connection: Connection) -> float | None:
+    spec = connection.state.chart_config
+    return await run_interactive(
+        pyramid_build_progress, connection.meta, spec.x_axis.column, spec.data_columns
+    )
+
+
+# 빌드 중 부분 타일을 다시 그릴지 보는 간격 (초)
+PARTIAL_REFRESH_S = 1.0
 
 _FRAME = "webchart_frame_seconds"
 _FRAME_HELP = "WS 프레임 하나를 viewport 수신부터 frame_end까지 보낸 시간"

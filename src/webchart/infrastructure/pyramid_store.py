@@ -19,6 +19,7 @@ import logging
 import math
 import shutil
 import threading
+import time
 import uuid
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -103,6 +104,12 @@ class DensityPlan:
     y_ranges: dict[str, tuple[float, float]]
 
 
+# 빌드 중 진행 파일: 레벨마다 완성된(더 바뀌지 않는) 앞쪽 버킷 수 (int64, 레벨 0..max_level)
+PROGRESS_FILE = "progress.npy"
+# 완성 구간을 위 레벨로 올리고 진행 파일에 적는 최소 간격 (초)
+PROGRESS_INTERVAL_S = 0.5
+
+
 def build_pyramid(
     store: RawStore,
     storage_dir: Path,
@@ -111,13 +118,36 @@ def build_pyramid(
     lattice_domain: XRange,
     max_level: int,
     density: DensityPlan | None = None,
+    *,
+    x_is_sorted: bool = False,
 ) -> int:
-    """레벨 0..max_level(과 밀도 레벨)을 storage_dir에 만들고 전체 크기(바이트)를 반환한다."""
+    """레벨 0..max_level(과 밀도 레벨)을 storage_dir에 만들고 전체 크기(바이트)를 반환한다.
+
+    점진 빌드: 레벨 파일을 처음부터 storage_dir에 만들고, 완성된 구간부터 채운다.
+    - 행은 메모리의 최상세 레벨에 합친다 (메모리 = 최상세 레벨, PYRAMID_MAX_BYTES로 상한).
+      파일 매핑 배열에 바로 합치면 페이지 폴트가 13배 늘어 빌드가 75% 느려졌다.
+    - x_is_sorted면(원본이 이 x로 정렬되어 있으면) 로우그룹을 x 순서로 합치므로, 지나온 구간의
+      버킷은 더 바뀌지 않는다. PROGRESS_INTERVAL_S마다 그 구간을 파일에 쓰고 위 레벨까지 올린 뒤
+      레벨마다 완성된 버킷 수를 진행 파일에 적는다. 읽는 쪽은 빌드가 끝나기 전에도 완성 구간을
+      정확히 그린다 (PyramidReader(building=True)). 데이터를 먼저 쓰고 수를 나중에 적는다.
+    - 정렬되지 않은 x는 끝날 때 한 번에 완성한다.
+    """
     if not y_columns:
         raise DatasetProcessingError("피라미드에는 y 컬럼이 하나 이상 필요하다")
     grid = BucketGrid.covering(lattice_domain, 1 << max_level)
-    row_count = np.zeros(grid.bucket_count, dtype=np.int64)
-    stats = {series: BucketStats.empty(grid.bucket_count) for series in y_columns}
+    storage_dir.mkdir(parents=True)
+    levels = [
+        _LevelArrays.create(level_dir(storage_dir, level), 1 << level, y_columns)
+        for level in range(max_level + 1)
+    ]
+    finest = _FinestLevel(
+        row_count=np.zeros(grid.bucket_count, dtype=np.int64),
+        stats={series: BucketStats.empty(grid.bucket_count) for series in y_columns},
+    )
+    progress_map = np.lib.format.open_memmap(
+        storage_dir / PROGRESS_FILE, mode="w+", dtype=np.int64, shape=(max_level + 1,)
+    )
+    progress: npt.NDArray[np.int64] = np.asarray(progress_map)
     densities = (
         {
             series: empty_density(
@@ -131,23 +161,35 @@ def build_pyramid(
         else {}
     )
 
+    previous_last_x = -np.inf
+    published_at = time.monotonic()
     for batch in store.iter_row_groups([x_column, *y_columns]):
-        _accumulate(batch, x_column, y_columns, grid, row_count, stats)
+        x_bounds = _accumulate(batch, x_column, y_columns, grid, finest.row_count, finest.stats)
         _accumulate_density(batch, x_column, densities)
-
-    storage_dir.mkdir(parents=True)
-    total_bytes = 0
-    for level in range(max_level, -1, -1):
-        total_bytes += _write_level(level_dir(storage_dir, level), row_count, stats)
-        if level > 0:
-            row_count = row_count.reshape(-1, 2).sum(axis=1)
-            stats = {series: level_stats.merge_pairs() for series, level_stats in stats.items()}
+        if not x_is_sorted or x_bounds is None:
+            continue
+        first_x, last_x = x_bounds
+        if first_x < previous_last_x:
+            # 정렬되어 있다고 했는데 아니다: 지나온 구간이 다시 바뀔 수 있어 더 알리지 않는다
+            logger.warning(f"피라미드 빌드: '{x_column}'이 정렬되어 있지 않아 끝날 때 완성한다")
+            x_is_sorted = False
+            continue
+        previous_last_x = last_x
+        if time.monotonic() - published_at >= PROGRESS_INTERVAL_S:
+            # last_x가 든 버킷에는 다음 로우그룹의 행이 더 들어올 수 있어 그 앞까지만 완성이다
+            done = int(np.clip(grid.index_of(np.array([last_x]))[0], 0, grid.bucket_count))
+            _publish_complete(finest, levels, progress, done)
+            published_at = time.monotonic()
+    _publish_complete(finest, levels, progress, grid.bucket_count)
+    # 디스크 동기화(msync)는 하지 않는다. 다른 프로세스는 페이지 캐시로 바로 보고, 이전의
+    # np.save도 동기화하지 않았다 (10억 행에서 동기화만 수 초였다).
+    del levels, progress, progress_map
 
     # 밀도: counts[행, 열] → 열 우선(열마다 행 rows개가 연속)으로 저장해 x 구간을 연속으로 자른다
     # 개수는 uint32로 저장한다 (셀 하나에 40억 점 미만). int64의 절반 크기다.
     columns_major = {series: d.counts.T.astype(np.uint32) for series, d in densities.items()}
     for level in range(density.max_level if density else -1, -1, -1):
-        total_bytes += _write_arrays(
+        _write_arrays(
             density_dir(storage_dir, level),
             {series: counts.reshape(-1) for series, counts in columns_major.items()},
         )
@@ -156,7 +198,95 @@ def build_pyramid(
                 series: counts.reshape(-1, 2, counts.shape[1]).sum(axis=1, dtype=np.uint32)
                 for series, counts in columns_major.items()
             }
-    return total_bytes
+    return sum(path.stat().st_size for path in storage_dir.rglob("*.npy"))
+
+
+@dataclass(frozen=True, slots=True)
+class _FinestLevel:
+    """빌드 중 행을 합치는 메모리의 최상세 레벨."""
+
+    row_count: npt.NDArray[np.int64]
+    stats: dict[str, BucketStats]
+
+
+@dataclass(frozen=True, slots=True)
+class _LevelArrays:
+    """빌드 중인 레벨 하나의 파일 (row_count와 시리즈별 BucketStats).
+
+    배열은 np.memmap이 아니라 같은 메모리를 가리키는 일반 ndarray 뷰다 (memmap 하위 클래스는
+    인덱싱마다 파이썬 쪽 처리를 거친다). maps는 매핑이 살아 있게 붙잡아 둔다.
+    """
+
+    row_count: npt.NDArray[np.int64]
+    stats: dict[str, BucketStats]
+    maps: list[np.memmap[Any, Any]]
+
+    @classmethod
+    def create(cls, directory: Path, buckets: int, y_columns: list[str]) -> "_LevelArrays":
+        """레벨 파일을 만든다. 버킷은 완성될 때 통째로 써지고, 그 전에는 읽지 않는다."""
+        directory.mkdir(parents=True)
+        template = BucketStats.empty(1)
+        maps: list[np.memmap[Any, Any]] = []
+
+        def new_array(name: str, dtype: np.dtype[Any]) -> npt.NDArray[Any]:
+            mapped = np.lib.format.open_memmap(
+                directory / f"{name}.npy", mode="w+", dtype=dtype, shape=(buckets,)
+            )
+            maps.append(mapped)
+            return np.asarray(mapped)
+
+        return cls(
+            row_count=new_array(_ROW_COUNT, np.dtype(np.int64)),
+            stats={
+                series: BucketStats(
+                    **{
+                        field: new_array(stat_column(series, field), getattr(template, field).dtype)
+                        for field in _STAT_FIELDS
+                    }
+                )
+                for series in y_columns
+            },
+            maps=maps,
+        )
+
+
+def _publish_complete(
+    finest: _FinestLevel,
+    levels: list[_LevelArrays],
+    progress: npt.NDArray[np.int64],
+    finest_done: int,
+) -> None:
+    """최상세 버킷 [0, finest_done)이 완성됐다: 파일에 쓰고, 위 레벨을 채우고, 진행 파일에 적는다.
+
+    레벨 L의 버킷 j는 아래 레벨 버킷 2j, 2j+1이 모두 완성되면 완성이다. 새로 완성된 구간만
+    순서대로 쓴다 (위 레벨은 2개씩 합친다, merge_pairs). 레벨마다 데이터를 먼저 쓰고 완성 수를
+    나중에 적는다.
+    """
+    top = len(levels) - 1
+    start = int(progress[top])
+    if finest_done > start:
+        written = slice(start, finest_done)
+        levels[top].row_count[written] = finest.row_count[written]
+        for series, file_stats in levels[top].stats.items():
+            for field in _STAT_FIELDS:
+                getattr(file_stats, field)[written] = getattr(finest.stats[series], field)[written]
+        progress[top] = finest_done
+    done = int(progress[top])
+    for level in range(top - 1, -1, -1):
+        child, parent = levels[level + 1], levels[level]
+        start, stop = int(progress[level]), done // 2
+        if stop > start:
+            pairs = slice(2 * start, 2 * stop)
+            parent.row_count[start:stop] = child.row_count[pairs].reshape(-1, 2).sum(axis=1)
+            for series, parent_stats in parent.stats.items():
+                child_stats = child.stats[series]
+                merged = BucketStats(
+                    **{f: getattr(child_stats, f)[pairs] for f in _STAT_FIELDS}
+                ).merge_pairs()
+                for field in _STAT_FIELDS:
+                    getattr(parent_stats, field)[start:stop] = getattr(merged, field)
+            progress[level] = stop
+        done = int(progress[level])
 
 
 def _accumulate_density(batch: pa.Table, x_column: str, densities: dict[str, DensityGrid]) -> None:
@@ -175,13 +305,16 @@ def _accumulate(
     grid: BucketGrid,
     row_count: IntArray,
     stats: dict[str, BucketStats],
-) -> None:
-    """로우그룹 하나를 최상세 레벨에 합친다."""
+) -> tuple[float, float] | None:
+    """로우그룹 하나를 최상세 레벨에 합치고, 합친 행의 (첫 x, 마지막 x)를 돌려준다.
+
+    x가 저장 순서대로 오름차순이면 첫 x가 최솟값, 마지막 x가 최댓값이다. 행이 없으면 None.
+    """
     x = canonical_from_arrow(batch.column(x_column))
     has_x = ~np.isnan(x)
     order = np.flatnonzero(has_x)
     if len(order) == 0:
-        return
+        return None
     x = x[order]
     if np.any(np.diff(x) < 0):  # 정렬 컬럼이 아닌 x로 빌드할 때
         sorted_positions = np.argsort(x, kind="stable")
@@ -195,14 +328,7 @@ def _accumulate(
         y = canonical_from_arrow(batch.column(series))[order]
         ids, part = aggregate_sorted(x, y, index)
         merge_into(stats[series], ids, part)
-
-
-def _write_level(directory: Path, row_count: IntArray, stats: dict[str, BucketStats]) -> int:
-    columns: dict[str, npt.NDArray[Any]] = {_ROW_COUNT: row_count}
-    for series, level_stats in stats.items():
-        for field in _STAT_FIELDS:
-            columns[stat_column(series, field)] = getattr(level_stats, field)
-    return _write_arrays(directory, columns)
+    return float(x[0]), float(x[-1])
 
 
 def _write_arrays(directory: Path, arrays: dict[str, npt.NDArray[Any]]) -> int:
@@ -243,13 +369,32 @@ class PyramidLevel:
 class PyramidReader:
     """피라미드 하나(데이터셋 × x 컬럼)의 레벨 읽기."""
 
-    def __init__(self, pyramid_dir: Path, info: PyramidInfo) -> None:
+    def __init__(self, pyramid_dir: Path, info: PyramidInfo, *, building: bool = False) -> None:
+        """building이면 빌드 중인 피라미드다: 레벨마다 진행 파일의 완성 버킷 앞까지만 정확하다."""
         if info.domain_start is None or info.domain_end is None:
             raise ValueError("피라미드 정보에 격자 범위가 없다")
         self._dir = pyramid_dir / info.storage
         self.info = info
         # 격자는 타일 크기와 무관하므로 tile_size_px는 아무 2의 거듭제곱이면 된다
         self.lattice = PixelLattice(XRange(info.domain_start, info.domain_end), tile_size_px=1)
+        # 진행 파일은 빌드 프로세스가 고치는 공유 매핑이라 읽을 때마다 최신 값이다
+        self._progress = open_array(self._dir / PROGRESS_FILE) if building else None
+
+    @property
+    def is_partial(self) -> bool:
+        """아직 완성되지 않은 버킷이 있는지 (레벨 0의 버킷 하나가 완성되면 전체가 완성이다)."""
+        return self._progress is not None and int(self._progress[0]) < 1
+
+    def complete_buckets(self, level: int) -> int:
+        """레벨의 앞쪽 몇 개 버킷이 완성됐는지. 완성된 피라미드는 레벨 전체다."""
+        if self._progress is None:
+            return 1 << level
+        return int(self._progress[level])
+
+    def progress(self) -> float:
+        """빌드 진행률 (최상세 레벨에서 완성된 버킷 비율, 0..1)."""
+        top = self.info.max_level
+        return self.complete_buckets(top) / (1 << top)
 
     def level(self, level: int) -> PyramidLevel:
         if not 0 <= level <= self.info.max_level:
@@ -308,15 +453,21 @@ class PyramidReader:
         )
         return result, is_exact
 
-    def window(self, level: PyramidLevel, series: str, first: int, count: int) -> SeriesWindow:
+    def window(
+        self, level: PyramidLevel, series: str, first: int, count: int, limit: int | None = None
+    ) -> SeriesWindow:
         """레벨의 버킷 `[first, first + count)`를 그대로 격자로 쓰는 창 (타일용, 정확).
 
         레벨 밖으로 나가는 부분(타일 덧그리기 여백이 격자 끝을 넘을 때)은 빈 버킷이다.
+        limit을 주면 버킷 [0, limit)만 읽는다 (빌드 중 완성 구간). 그 뒤는 빈 버킷이고 오른쪽
+        이웃도 찾지 않는다 (아직 바뀌는 값으로 선을 잇지 않는다).
         """
         width = level.grid.bucket_width
         grid = BucketGrid(level.grid.origin + first * width, width, count)
-        low = min(max(first, 0), level.grid.bucket_count)
-        high = max(min(first + count, level.grid.bucket_count), low)
+        end = level.grid.bucket_count if limit is None else min(limit, level.grid.bucket_count)
+        # 읽을 수 있는 [0, end)와 창 [first, first + count)의 겹침. 창이 통째로 end 뒤면 비어 있다.
+        low = min(max(first, 0), first + count)
+        high = max(min(first + count, end), low)
         stats = BucketStats.concat(
             [
                 BucketStats.empty(low - first),
@@ -324,7 +475,7 @@ class PyramidReader:
                 BucketStats.empty(first + count - high),
             ]
         )
-        lead, trail = _neighbor_buckets(level, low, high)
+        lead, trail = _neighbor_buckets(level, low, high, end)
         return SeriesWindow(
             grid=grid,
             stats=stats,
@@ -372,15 +523,26 @@ def _single(level: PyramidLevel, series: str, bucket: int | None) -> BucketStats
     return level.stats(series, slice(bucket, bucket + 1))
 
 
-def _neighbor_buckets(level: PyramidLevel, first: int, stop: int) -> tuple[int | None, int | None]:
-    """[first, stop) 바깥에서 행이 있는 가장 가까운 버킷 (왼쪽, 오른쪽)."""
-    return nearest_filled_bucket(level, first, step=-1), nearest_filled_bucket(level, stop, step=1)
+def _neighbor_buckets(
+    level: PyramidLevel, first: int, stop: int, limit: int | None = None
+) -> tuple[int | None, int | None]:
+    """[first, stop) 바깥에서 행이 있는 가장 가까운 버킷 (왼쪽, 오른쪽). limit 뒤는 찾지 않는다."""
+    left_boundary = first if limit is None else min(first, limit)
+    return (
+        nearest_filled_bucket(level, left_boundary, step=-1),
+        nearest_filled_bucket(level, stop, step=1, limit=limit),
+    )
 
 
-def nearest_filled_bucket(level: PyramidLevel, boundary: int, step: int) -> int | None:
+def nearest_filled_bucket(
+    level: PyramidLevel, boundary: int, step: int, limit: int | None = None
+) -> int | None:
     """boundary 바깥 방향(step=-1이면 왼쪽 [.., boundary), 1이면 오른쪽 [boundary, ..))으로
-    행이 있는 가장 가까운 버킷."""
-    return _search(level.row_count, boundary, step)
+    행이 있는 가장 가까운 버킷. limit을 주면 [0, limit) 안에서만 찾는다."""
+    rows = level.row_count if limit is None else level.row_count[:limit]
+    if boundary > len(rows):
+        return None if step > 0 else _search(rows, len(rows), step)
+    return _search(rows, boundary, step)
 
 
 def _search(rows: IntArray, boundary: int, step: int) -> int | None:

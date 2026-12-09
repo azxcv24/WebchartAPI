@@ -156,13 +156,18 @@ _is_paint_worker = False
 
 
 def _init_paint_worker(server_settings: dict[str, Any]) -> None:
-    """그리기 프로세스 시작: 서버 프로세스의 설정을 그대로 쓰고, 워커임을 표시한다.
-
-    워커는 타일을 읽으려고 data_dir 등 설정을 쓴다. spawn이라 환경 변수에서 설정을 새로
-    읽는데, 서버가 실행 중에 바꾼 값(테스트의 임시 data_dir 등)과 달라지지 않게 덮어쓴다.
-    """
+    """그리기 프로세스 시작: 서버 프로세스의 설정을 그대로 쓰고, 워커임을 표시한다."""
     global _is_paint_worker
     _is_paint_worker = True
+    apply_server_settings(server_settings)
+
+
+def apply_server_settings(server_settings: dict[str, Any]) -> None:
+    """자식 프로세스(그리기·피라미드 빌드)가 서버 프로세스와 같은 설정을 쓰게 한다.
+
+    자식은 data_dir 등 설정으로 파일을 읽고 쓴다. spawn이라 환경 변수에서 설정을 새로
+    읽는데, 서버가 실행 중에 바꾼 값(테스트의 임시 data_dir 등)과 달라지지 않게 덮어쓴다.
+    """
     for name, value in server_settings.items():
         setattr(settings, name, value)
 

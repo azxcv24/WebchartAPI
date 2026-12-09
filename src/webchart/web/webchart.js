@@ -116,6 +116,8 @@ export class WebChart {
         this.frameYKey.set(message.req_id, JSON.stringify(message.y_ranges));
         break;
       case "frame_end":
+        // partial이면 같은 req_id로 갱신 타일과 frame_end가 더 온다 (피라미드 빌드 중 스트리밍).
+        // 갱신 타일은 같은 키의 비트맵을 바꿔 끼운다.
         this.frameYKey.delete(message.req_id - 64);
         this.onFrameEnd?.(message);
         break;

@@ -102,6 +102,8 @@ class RenderedTile:
     image: bytes
     is_exact: bool
     source: str  # "raw", "pyramid:L{n}", "pyramid:D{n}"(밀도), "cache", 여럿이면 "+"로 잇는다
+    # 빌드 중인 피라미드의 완성 구간까지만 그린 타일. 캐시하지 않고, 빌드가 진행되면 다시 그린다.
+    is_partial: bool = False
 
 
 # 렌더 우선순위 (작을수록 먼저). 그리기가 포화되면 보이는 타일을 프리페치보다 먼저 그린다.
@@ -120,6 +122,7 @@ class TileDrawings:
     drawings: list[LayerDrawing]
     is_exact: bool
     source: str
+    is_partial: bool = False
 
 
 def tile_drawings(request: TileRequest) -> TileDrawings:
@@ -129,6 +132,7 @@ def tile_drawings(request: TileRequest) -> TileDrawings:
     bucket_columns = bucket_layer_columns(spec)
     exact: list[bool] = []
     sources: list[str] = []
+    partial = False
 
     padding = request.overdraw_px
     windows = fill_windows = None
@@ -139,6 +143,7 @@ def tile_drawings(request: TileRequest) -> TileDrawings:
         fill_windows = windows.cropped(padding, request.size_px)
         exact.append(windows.is_exact)
         sources.append(windows.source)
+        partial = windows.is_partial
 
     densities: dict[int, DensityGrid] = {}
     for index, layer in enumerate(spec.layers):
@@ -157,7 +162,7 @@ def tile_drawings(request: TileRequest) -> TileDrawings:
             sources.append(result.source)
 
     drawings = project_layers(spec, windows, densities, request.dpr, fill_windows)
-    return TileDrawings(drawings, all(exact), "+".join(dict.fromkeys(sources)))
+    return TileDrawings(drawings, all(exact), "+".join(dict.fromkeys(sources)), partial)
 
 
 def render_tile(request: TileRequest) -> RenderedTile:
@@ -178,7 +183,9 @@ def render_tile(request: TileRequest) -> RenderedTile:
         request.spec.background_color,
         request.overdraw_px,
     )
-    return RenderedTile(request.tile, request.dpr, image, drawn.is_exact, drawn.source)
+    return RenderedTile(
+        request.tile, request.dpr, image, drawn.is_exact, drawn.source, drawn.is_partial
+    )
 
 
 class PipelineTileRenderer:
@@ -277,6 +284,8 @@ class CachedTileRenderer:
         metrics.increment(_TILE_REQUESTS, _TILE_REQUESTS_HELP, outcome="rendered")
         metrics.increment(_EXACT, _EXACT_HELP, source=source, exact=str(rendered.is_exact).lower())
         metrics.observe(_LATENCY, _LATENCY_HELP, time.perf_counter() - started, source=source)
+        if rendered.is_partial:
+            return rendered  # 빌드가 진행되면 달라진다: 캐시하지 않는다
         self._memory.put(key, rendered.image)
         try:
             await redis_cache.set_tile(key, rendered.image)

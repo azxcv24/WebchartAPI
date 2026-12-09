@@ -157,6 +157,9 @@ class DatasetMeta(BaseModel):
     error_message: str | None = None
     # x 컬럼 이름 → 그 컬럼의 피라미드
     pyramids: dict[str, PyramidInfo] = Field(default_factory=dict)
+    # x 컬럼 이름 → 지금 만드는 중인 피라미드. 다 만들면 pyramids로 옮긴다. 빌드 중에도 진행
+    # 파일이 가리키는 완성 구간은 읽을 수 있다 (infrastructure/pyramid_store.py 점진 빌드).
+    pyramid_builds: dict[str, PyramidInfo] = Field(default_factory=dict)
 
 
 class RemoteSourceSpec(BaseModel):

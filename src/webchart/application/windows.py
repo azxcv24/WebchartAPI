@@ -10,7 +10,11 @@
    폭 이내의 근사로 남기고 exact=false로 표시한다
 4. 그 외 → 원본 즉석 집계 (정확하지만 읽는 행 수에 비례해 느리다).
    자동 피라미드 대상이면 기다리게 하지 않고 PyramidBuildingError(503)로 돌려보낸다
-   (application/pyramid_jobs.py). 타일도 같다.
+   (application/pyramid_jobs.py).
+
+타일은 피라미드를 만드는 중에도 그린다 (스트리밍). 빌드 중인 피라미드의 완성 구간 안에 있는
+타일은 정확하고, 완성 구간에 걸친 타일은 원본이 예산 안이면 원본으로, 아니면 완성 구간만 채운
+부분 타일(is_partial)로 그린다. WS 프레임은 빌드가 진행되는 대로 부분 타일을 다시 보낸다.
 
 x범위를 지정하지 않은 정적 렌더는 snap_auto_view로 자동 범위를 최상세 버킷 경계에 맞춘다.
 그러면 열 경계에 걸친 버킷이 없어 3이 원본을 읽지 않고도 정확하다.
@@ -46,11 +50,14 @@ class WindowSet:
         windows: y 컬럼 이름 → 창 (요청한 순서)
         is_exact: 원본 전체로 그린 그림과 같음을 보증하는지
         source: "raw" 또는 "pyramid:L{레벨}"
+        is_partial: 빌드 중인 피라미드의 완성 구간까지만 채운 창 (나머지는 비어 있다).
+            빌드가 진행되면 다시 그려야 하고 캐시하지 않는다.
     """
 
     windows: dict[str, SeriesWindow]
     is_exact: bool
     source: str
+    is_partial: bool = False
 
     def cropped(self, first: int, count: int) -> "WindowSet":
         """격자의 버킷 [first, first + count)만 남긴 창 (이웃 없음). 덧그리기 여백을 뺄 때 쓴다."""
@@ -63,7 +70,7 @@ class WindowSet:
             )
             for name, window in self.windows.items()
         }
-        return WindowSet(windows, self.is_exact, self.source)
+        return WindowSet(windows, self.is_exact, self.source, self.is_partial)
 
     def y_bounds(self) -> tuple[float, float] | None:
         """격자 안(이웃 제외) 모든 시리즈의 y 최솟값·최댓값."""
@@ -96,9 +103,34 @@ def pyramid_dir(dataset_id: str, x_column: str) -> Path:
     return settings.data_dir / "datasets" / dataset_id / "pyramid" / x_column
 
 
-def usable_pyramid(meta: DatasetMeta, x_column: str, y_columns: list[str]) -> PyramidReader | None:
-    """지금 원본과 맞고 요청한 시리즈를 모두 담은 피라미드. 없으면 None."""
-    info: PyramidInfo | None = meta.pyramids.get(x_column)
+def usable_pyramid(
+    meta: DatasetMeta, x_column: str, y_columns: list[str], allow_building: bool = False
+) -> PyramidReader | None:
+    """지금 원본과 맞고 요청한 시리즈를 모두 담은 피라미드. 없으면 None.
+
+    allow_building이면 다 만든 피라미드가 없을 때 빌드 중인 피라미드를 돌려준다
+    (reader.is_partial, 완성 구간은 reader.complete_buckets). 타일만 쓴다.
+    """
+    reader = _open_pyramid(meta, x_column, y_columns, meta.pyramids.get(x_column), False)
+    if reader is None and allow_building:
+        info = meta.pyramid_builds.get(x_column)
+        reader = _open_pyramid(meta, x_column, y_columns, info, True)
+    return reader
+
+
+def pyramid_build_progress(meta: DatasetMeta, x_column: str, y_columns: list[str]) -> float | None:
+    """타일이 빌드 중인 피라미드를 쓰고 있으면 그 진행률(0..1). 아니면 None."""
+    reader = usable_pyramid(meta, x_column, y_columns, allow_building=True)
+    return reader.progress() if reader is not None and reader.is_partial else None
+
+
+def _open_pyramid(
+    meta: DatasetMeta,
+    x_column: str,
+    y_columns: list[str],
+    info: PyramidInfo | None,
+    building: bool,
+) -> PyramidReader | None:
     if info is None or info.version != PYRAMID_FORMAT_VERSION:
         return None
     if info.data_version != meta.data_version:
@@ -106,7 +138,7 @@ def usable_pyramid(meta: DatasetMeta, x_column: str, y_columns: list[str]) -> Py
     if not set(y_columns) <= set(info.columns):
         return None
     try:
-        return PyramidReader(pyramid_dir(meta.dataset_id, x_column), info)
+        return PyramidReader(pyramid_dir(meta.dataset_id, x_column), info, building=building)
     except (ValueError, OSError) as error:
         logger.warning(f"피라미드를 열 수 없어 원본을 쓴다: {error}")
         return None
@@ -133,7 +165,7 @@ def fetch_tile_windows(
         tile_grid.bucket_count + 2 * padding,
     )
     level_number = lattice.tile_level(tile.zoom, dpr)
-    reader = usable_pyramid(meta, x_column, y_columns)
+    reader = usable_pyramid(meta, x_column, y_columns, allow_building=True)
     if (
         reader is not None
         and level_number <= reader.info.max_level
@@ -141,8 +173,19 @@ def fetch_tile_windows(
     ):
         level = reader.level(level_number)
         first = tile.index * tile_grid.bucket_count - padding
-        windows = {s: reader.window(level, s, first, grid.bucket_count) for s in y_columns}
-        return WindowSet(windows, is_exact=True, source=f"pyramid:L{level_number}")
+        complete = reader.complete_buckets(level_number)
+        source = f"pyramid:L{level_number}"
+        if first + grid.bucket_count <= complete or not reader.is_partial:
+            windows = {s: reader.window(level, s, first, grid.bucket_count) for s in y_columns}
+            return WindowSet(windows, is_exact=True, source=source)
+        # 빌드 중이고 타일이 완성 구간에 걸친다: 원본이 싸면 원본으로, 아니면 완성 구간만
+        rows = raw_store(meta).estimate_rows(x_column, grid.x_range)
+        if rows <= settings.exact_raw_row_budget:
+            return _raw_windows(meta, x_column, y_columns, grid)
+        windows = {
+            s: reader.window(level, s, first, grid.bucket_count, limit=complete) for s in y_columns
+        }
+        return WindowSet(windows, is_exact=False, source=f"{source}:building", is_partial=True)
     if reader is None:
         rows = raw_store(meta).estimate_rows(x_column, grid.x_range)
         require_pyramid(meta, x_column, rows, settings.exact_raw_row_budget)

@@ -2,6 +2,9 @@
 
 import logging
 import math
+import shutil
+from collections.abc import Callable
+from datetime import UTC, datetime
 
 from webchart.application.windows import lattice_for, pyramid_dir
 from webchart.config import settings
@@ -83,15 +86,6 @@ def _build_locked(dataset_id: str, x_column: str, columns: list[str] | None) -> 
     )
     density = _density_plan(meta, y_columns, max_level)
     storage = new_storage_name()
-    size_bytes = build_levels(
-        raw_store(meta),
-        pyramid_dir(dataset_id, x_column) / storage,
-        x_column,
-        y_columns,
-        domain,
-        max_level,
-        density,
-    )
     info = PyramidInfo(
         version=PYRAMID_FORMAT_VERSION,
         storage=storage,
@@ -104,18 +98,48 @@ def _build_locked(dataset_id: str, x_column: str, columns: list[str] | None) -> 
         density_max_level=density.max_level if density else None,
         density_rows=density.rows if density else 0,
         density_y_ranges=density.y_ranges if density else {},
-        size_bytes=size_bytes,
     )
+    storage_dir = pyramid_dir(dataset_id, x_column) / storage
+    # 빌드 중인 피라미드를 알린다. 원본이 이 x로 정렬되어 있으면 완성 구간이 왼쪽부터 늘어,
+    # 타일은 빌드가 끝나기 전에도 그 구간을 그려 보낸다 (스트리밍).
+    _update_meta(dataset_id, lambda fresh: fresh.pyramid_builds.__setitem__(x_column, info))
+    try:
+        size_bytes = build_levels(
+            raw_store(meta),
+            storage_dir,
+            x_column,
+            y_columns,
+            domain,
+            max_level,
+            density,
+            x_is_sorted=meta.sort_column == x_column,
+        )
+    except BaseException:
+        _update_meta(dataset_id, lambda fresh: fresh.pyramid_builds.pop(x_column, None))
+        shutil.rmtree(storage_dir, ignore_errors=True)
+        raise
+    info = info.model_copy(update={"size_bytes": size_bytes, "built_at": datetime.now(UTC)})
 
-    # 락 밖에서 meta를 고치는 작업(상태 기록 등)을 덮어쓰지 않도록 다시 읽어 피라미드 항목만 바꾼다
-    fresh = get_dataset_meta(dataset_id)
-    fresh.pyramids[x_column] = info
-    save_dataset_meta(fresh)
+    def finish(fresh: DatasetMeta) -> None:
+        fresh.pyramids[x_column] = info
+        fresh.pyramid_builds.pop(x_column, None)
+
+    _update_meta(dataset_id, finish)
     remove_old_storage(pyramid_dir(dataset_id, x_column), keep=storage)
     logger.info(
         f"피라미드 빌드: {dataset_id}/{x_column} L0..L{max_level}, {size_bytes / 1e6:.1f} MB"
     )
     return info
+
+
+def _update_meta(dataset_id: str, change: Callable[[DatasetMeta], object]) -> None:
+    """meta.json을 다시 읽어 change만 적용해 저장한다.
+
+    락 밖에서 meta를 고치는 작업(상태 기록 등)을 덮어쓰지 않도록 피라미드 항목만 바꾼다.
+    """
+    fresh = get_dataset_meta(dataset_id)
+    change(fresh)
+    save_dataset_meta(fresh)
 
 
 # 밀도 최상세 레벨의 셀 수 상한 (데이터 행 수 대비)
