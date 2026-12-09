@@ -254,3 +254,38 @@ def test_build_in_subprocess(monkeypatch):
 def _wait_for_pyramid(dataset_id: str, x_column: str = "x"):
     assert pyramid_jobs.wait_idle(60)
     return get_dataset_meta(dataset_id).pyramids[x_column]
+
+
+def test_viewport_y_range_is_planned_from_the_completed_part(monkeypatch):
+    """VIEWPORT y범위도 빌드를 기다리지 않는다: 완성 구간의 값으로 범위를 잡는다."""
+    from webchart.application.tiles import plan_frame
+    from webchart.application.windows import fetch_view_windows
+    from webchart.application.y_ranges import effective_policy
+    from webchart.core.errors import PyramidBuildingError
+    from webchart.domain.geometry import BucketGrid
+    from webchart.domain.y_range import YRangePolicy
+
+    _ingest("viewport")
+    gate = _Gate(monkeypatch, after=20)
+    pyramid_jobs.schedule_pyramid_build("viewport", "x")
+    assert gate.reached.wait(10)
+    meta = get_dataset_meta("viewport")
+    spec = ChartSpec(
+        dataset_id="viewport",
+        x_axis={"column": "x"},
+        layers=[{"kind": "line", "column": "y"}],
+        axes={"y": {"range_policy": "viewport"}},
+    )
+    lattice = lattice_for(meta, "x", settings.tile_size)
+    assert effective_policy(spec.axis("y"), YRangePolicy.GLOBAL) is YRangePolicy.VIEWPORT
+
+    # 이전 경로(임의 격자 집계)는 원본을 예산 넘게 읽어야 해서 빌드를 기다리게 했다
+    with pytest.raises(PyramidBuildingError):
+        fetch_view_windows(meta, "x", ["y"], BucketGrid.covering(lattice.domain, 1024))
+
+    plan = plan_frame(meta, spec, lattice.domain, ZOOM, prefetch_radius=0)  # 기다리지 않는다
+    low, high = plan.y_ranges["y"].as_tuple()
+    assert low < -0.9 and high > 0.9  # 완성 구간에 sin이 여러 주기 들어 있다
+
+    gate.release.set()
+    _wait_for_pyramid("viewport")

@@ -72,6 +72,30 @@ class WindowSet:
         }
         return WindowSet(windows, self.is_exact, self.source, self.is_partial)
 
+    @classmethod
+    def joined(cls, parts: list["WindowSet"]) -> "WindowSet":
+        """이웃한 격자들(왼쪽부터, 같은 버킷 폭)의 창을 하나로 잇는다 (프레임의 보이는 타일들)."""
+        windows = {}
+        for name in parts[0].windows:
+            series = [part.windows[name] for part in parts]
+            first_grid = series[0].grid
+            windows[name] = SeriesWindow(
+                grid=BucketGrid(
+                    first_grid.origin,
+                    first_grid.bucket_width,
+                    sum(window.grid.bucket_count for window in series),
+                ),
+                stats=BucketStats.concat([window.stats for window in series]),
+                lead=series[0].lead,
+                trail=series[-1].trail,
+            )
+        return cls(
+            windows,
+            is_exact=all(part.is_exact for part in parts),
+            source="+".join(dict.fromkeys(part.source for part in parts)),
+            is_partial=any(part.is_partial for part in parts),
+        )
+
     def y_bounds(self) -> tuple[float, float] | None:
         """격자 안(이웃 제외) 모든 시리즈의 y 최솟값·최댓값."""
         bounds = [b for w in self.windows.values() if (b := w.stats.y_bounds()) is not None]

@@ -340,6 +340,8 @@ def plan_frame(
 
     VIEWPORT y범위는 보이는 타일들의 실제 격자(피라미드 레벨과 정렬)로 집계해 구한다.
     막대처럼 값이 해상도에 따라 달라지는 레이어도 타일에 그려질 값 그대로 범위를 잡는다.
+    타일과 같은 경로로 읽으므로 피라미드를 만드는 중이면 완성 구간으로 범위를 잡는다
+    (기다리게 하지 않는다).
     """
     lattice = lattice_for(meta, spec.x_axis.column, settings.tile_size)
     visible = lattice.tiles_covering(view, zoom)
@@ -349,10 +351,11 @@ def plan_frame(
 
     def probe() -> WindowSet:
         if visible:
-            first = lattice.tile_grid(visible[0], dpr)
-            grid = BucketGrid(first.origin, first.bucket_width, first.bucket_count * len(visible))
-        else:
-            grid = BucketGrid.covering(view, VIEWPORT_PROBE_BUCKETS)
+            x_column, columns = spec.x_axis.column, spec.data_columns
+            return WindowSet.joined(
+                [fetch_tile_windows(meta, x_column, columns, lattice, t, dpr) for t in visible]
+            )
+        grid = BucketGrid.covering(view, VIEWPORT_PROBE_BUCKETS)
         return fetch_view_windows(meta, spec.x_axis.column, spec.data_columns, grid)
 
     y_ranges = resolve_y_ranges(meta, spec, YRangePolicy.GLOBAL, probe, dpr, snap_viewport=True)
