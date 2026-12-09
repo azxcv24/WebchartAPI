@@ -34,6 +34,9 @@ class Settings(BaseSettings):
     # 정렬 중 최대 메모리는 이것의 약 3배이고 원본 크기와 무관하다. 임시 디스크는 원본의
     # 압축 해제 크기(lz4로 압축해 쓴다)만큼 더 든다.
     ingest_sort_memory_bytes: int = 1024**3
+    # 인제스트에서 Parquet 파일을 동시에 쓰는 스레드 수 (파일 하나 128MB씩). 쓰기(인코딩·압축)가
+    # 인제스트 시간의 대부분이다. 메모리 ≈ (이 값 + 1) × 128MB
+    ingest_write_threads: int = Field(default_factory=lambda: min(4, os.cpu_count() or 1))
 
     # 원격 수집 커넥터
     # file:// 인제스트가 읽을 수 있는 디렉터리. None이면 file:// 인제스트를 거부한다

@@ -15,6 +15,8 @@
 import logging
 import math
 import shutil
+import threading
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from types import TracebackType
 
@@ -87,7 +89,8 @@ def write_sorted(source: BatchSource, data_dir: Path, sort_column: str | None) -
 
 
 # 결과 파일 하나의 목표 크기 (Arrow 메모리 기준 바이트). 넘으면 로우그룹 경계에서 다음 파일로.
-RUN_FILE_BYTES = 1 << 30
+# 파일 하나가 쓰기 스레드 하나의 일감이다. 인제스트 메모리 ≈ (쓰기 스레드 수 + 1) × 이 크기.
+RUN_FILE_BYTES = 128 << 20
 
 
 def parquet_write_options(schema: pa.Schema) -> dict[str, object]:
@@ -114,9 +117,12 @@ class RunWriter:
 
     - 배치 크기와 상관없이 로우그룹이 settings.ingest_row_group_rows 행이 되게, 남는 행을 다음
       배치와 합쳐 쓴다 (마지막 로우그룹만 짧다). zone map이 로우그룹 단위라 크기가 고르게 한다.
-    - 파일이 RUN_FILE_BYTES를 넘으면 로우그룹 경계에서 다음 파일을 연다.
+    - 로우그룹을 file_bytes만큼 모으면 그 파일을 쓰기 스레드에 넘기고 다음 파일을 모은다.
+      Parquet 쓰기(인코딩·압축)는 GIL을 놓아 파일 여러 개를 동시에 쓴다. 파일 번호는 받은
+      순서라 파일을 이어 읽으면 원래 순서다 (정렬된 원본은 파일 사이에서도 정렬되어 있다).
+    - 동시에 쓰는 파일은 write_threads개까지다. 그보다 많이 모이면 하나가 끝날 때까지 기다리므로
+      메모리는 (write_threads + 1) × file_bytes 정도로 원본 크기와 무관하다.
     - sort_column을 주면 쓰는 순서대로 오름차순인지 지켜본다 (is_sorted, SortCheck).
-    - 메모리는 로우그룹 하나와 배치 하나 정도다.
     """
 
     def __init__(
@@ -125,19 +131,24 @@ class RunWriter:
         schema: pa.Schema,
         sort_column: str | None = None,
         row_group_rows: int | None = None,
-        file_bytes: int = RUN_FILE_BYTES,
+        file_bytes: int | None = None,
+        write_threads: int | None = None,
     ) -> None:
         self.target_dir = target_dir
         self.schema = schema
         self.sort_column = sort_column
         self.row_group_rows = row_group_rows or settings.ingest_row_group_rows
-        self.file_bytes = file_bytes
+        self.file_bytes = RUN_FILE_BYTES if file_bytes is None else file_bytes
+        self.write_threads = max(1, write_threads or settings.ingest_write_threads)
         self._sort_check = SortCheck()
         self._pending: list[pa.RecordBatch] = []
         self._pending_rows = 0
-        self._writer: pq.ParquetWriter | None = None
+        self._groups: list[pa.Table] = []  # 다음 파일에 들어갈 로우그룹
+        self._group_bytes = 0
         self._file_count = 0
-        self._written_bytes = 0
+        self._pool: ThreadPoolExecutor | None = None
+        self._writing = threading.BoundedSemaphore(self.write_threads)
+        self._files: list[Future[None]] = []
 
     @property
     def is_sorted(self) -> bool:
@@ -145,6 +156,7 @@ class RunWriter:
 
     def __enter__(self) -> "RunWriter":
         self.target_dir.mkdir(parents=True)
+        self._pool = ThreadPoolExecutor(self.write_threads, thread_name_prefix="ingest-write")
         return self
 
     def __exit__(
@@ -153,12 +165,19 @@ class RunWriter:
         exc: BaseException | None,
         tb: TracebackType | None,
     ) -> None:
-        if exc_type is None:
-            self._flush(final=True)
-            if self._writer is None:
-                self._open_next_file()  # 행이 없어도 스키마를 담은 파일 하나는 남긴다
-        if self._writer is not None:
-            self._writer.close()
+        assert self._pool is not None
+        try:
+            if exc_type is None:
+                self._flush(final=True)
+                if self._groups or self._file_count == 0:
+                    self._submit_file()  # 행이 없어도 스키마를 담은 파일 하나는 남긴다
+            for written in self._files:
+                if exc_type is None:
+                    written.result()  # 쓰기 스레드의 오류를 여기서 낸다
+                else:
+                    written.cancel()
+        finally:
+            self._pool.shutdown(wait=True)
 
     def write(self, batch: pa.RecordBatch) -> None:
         if self.sort_column is not None:
@@ -169,7 +188,7 @@ class RunWriter:
             self._flush(final=False)
 
     def _flush(self, final: bool) -> None:
-        """모인 행을 로우그룹으로 쓴다. final이 아니면 로우그룹 하나가 안 되는 나머지는 남긴다."""
+        """모인 행을 로우그룹으로 나눈다. final이 아니면 로우그룹 하나가 안 되는 나머지는 남긴다."""
         if not self._pending_rows:
             return
         table = pa.Table.from_batches(self._pending, schema=self.schema)
@@ -177,22 +196,37 @@ class RunWriter:
         whole = table.num_rows if final else table.num_rows // size * size
         for offset in range(0, whole, size):
             group = table.slice(offset, min(size, whole - offset))
-            if self._writer is None or self._written_bytes >= self.file_bytes:
-                self._open_next_file()
-            assert self._writer is not None
-            self._writer.write_table(group, row_group_size=size)
-            self._written_bytes += group.nbytes
+            self._groups.append(group)
+            self._group_bytes += group.nbytes
+            if self._group_bytes >= self.file_bytes:
+                self._submit_file()
         rest = table.slice(whole)
         self._pending = rest.to_batches()
         self._pending_rows = rest.num_rows
 
-    def _open_next_file(self) -> None:
-        if self._writer is not None:
-            self._writer.close()
-        path = self.target_dir / f"part.{self._file_count}.parquet"
-        self._writer = pq.ParquetWriter(path, self.schema, **parquet_write_options(self.schema))
+    def _submit_file(self) -> None:
+        """모은 로우그룹을 다음 파일로 쓰게 넘긴다. 쓰는 중인 파일이 꽉 찼으면 기다린다."""
+        assert self._pool is not None
+        for written in self._files:
+            if written.done() and written.exception() is not None:
+                raise written.exception()  # type: ignore[misc]
+        groups, index = self._groups, self._file_count
+        self._groups, self._group_bytes = [], 0
         self._file_count += 1
-        self._written_bytes = 0
+        self._writing.acquire()
+        try:
+            written = self._pool.submit(self._write_file, index, groups)
+        except BaseException:
+            self._writing.release()
+            raise
+        written.add_done_callback(lambda _: self._writing.release())
+        self._files.append(written)
+
+    def _write_file(self, index: int, groups: list[pa.Table]) -> None:
+        path = self.target_dir / f"part.{index}.parquet"
+        with pq.ParquetWriter(path, self.schema, **parquet_write_options(self.schema)) as writer:
+            for group in groups:
+                writer.write_table(group, row_group_size=self.row_group_rows)
 
 
 class SortCheck:
