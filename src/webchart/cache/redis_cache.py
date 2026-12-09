@@ -24,11 +24,25 @@ async def init_redis() -> redis.Redis:
     global _pool
     async with _init_lock:
         if _pool is None:
-            _pool = redis.from_url(
-                settings.redis_url,
-                decode_responses=False,  # 타일 이미지는 바이너리다
-            )
+            _pool = new_client(settings.redis_url)
     return _pool
+
+
+def new_client(url: str, **connection_kwargs: Any) -> redis.Redis:
+    """연결이 다 쓰이면 기다리는 풀을 쓰는 클라이언트를 만든다.
+
+    기본 풀은 상한(redis-py 8: 100)을 넘는 순간 MaxConnectionsError를 낸다. 이 풀은
+    redis_max_connections개까지 열고, 그 뒤 요청은 redis_pool_timeout_s까지 빈 연결을
+    기다린다. from_pool이라 클라이언트를 닫으면 풀도 닫힌다.
+    """
+    connections = redis.BlockingConnectionPool.from_url(
+        url,
+        max_connections=settings.redis_max_connections,
+        timeout=settings.redis_pool_timeout_s,
+        decode_responses=False,  # 타일 이미지는 바이너리다
+        **connection_kwargs,
+    )
+    return redis.Redis.from_pool(connections)
 
 
 async def get_redis() -> redis.Redis:

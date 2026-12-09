@@ -16,6 +16,11 @@ class Settings(BaseSettings):
 
     # 타일 캐시(L2)와 세션 상태를 두는 Redis
     redis_url: str = "redis://localhost:6379/0"
+    # 워커 하나가 여는 Redis 연결 상한. 넘으면 오류를 내지 않고 빈 연결을 기다린다
+    # (redis_pool_timeout_s까지). redis-py 8은 기본 상한이 100이고 넘으면 바로 실패해,
+    # 사용자 128명이 동시에 세션을 만들 때 29개가 500으로 끝났다.
+    redis_max_connections: int = 256
+    redis_pool_timeout_s: float = 10.0
 
     # 데이터셋(Parquet·메타데이터·피라미드) 저장 루트
     data_dir: Path = Path("/data/webchart")
