@@ -73,7 +73,8 @@ x범위를 지정하지 않은 정적 렌더는 자동 범위를 피라미드 �
 `meta.pyramid_builds`에 있다가 끝나면 `pyramids`로 옮긴다.
 타일은 빌드 중에도 그린다: 완성 구간 안은 정확(캐시), 걸치면 원본(예산 안) 또는 부분 타일(`is_partial`, 캐시 안 함).
 WS는 `frame_end(partial, progress)` 뒤 빌드가 진행되는 대로 부분 타일을 다시 보낸다.
-빌드가 아직 시작 전이거나 정적 이미지·밀도 레이어처럼 부분을 못 쓰는 요청은 `PyramidBuildingError`
+밀도 레벨도 열 우선이라 같은 방식(`density_progress.npy`)이다. 빌드가 아직 시작 전이거나 정적 이미지처럼
+부분을 못 쓰는 요청은 `PyramidBuildingError`
 (503 + Retry-After, WS error `PYRAMID_BUILDING`)로 돌려보낸다. 빌드가 실패한 데이터 버전은 막지 않는다.
 엔진 원칙: 메모리는 데이터 크기에 비례하지 않게, 느린 일은 기다리게 하지 말고 완성된 만큼 흘려보낸다.
 

@@ -143,7 +143,7 @@ def tile_drawings(request: TileRequest) -> TileDrawings:
         fill_windows = windows.cropped(padding, request.size_px)
         exact.append(windows.is_exact)
         sources.append(windows.source)
-        partial = windows.is_partial
+        partial = partial or windows.is_partial
 
     densities: dict[int, DensityGrid] = {}
     for index, layer in enumerate(spec.layers):
@@ -160,6 +160,7 @@ def tile_drawings(request: TileRequest) -> TileDrawings:
             densities[index] = result.density
             exact.append(result.is_exact)
             sources.append(result.source)
+            partial = partial or result.is_partial
 
     drawings = project_layers(spec, windows, densities, request.dpr, fill_windows)
     return TileDrawings(drawings, all(exact), "+".join(dict.fromkeys(sources)), partial)

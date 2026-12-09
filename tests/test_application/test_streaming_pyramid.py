@@ -289,3 +289,30 @@ def test_viewport_y_range_is_planned_from_the_completed_part(monkeypatch):
 
     gate.release.set()
     _wait_for_pyramid("viewport")
+
+
+def test_density_tiles_stream_while_building(monkeypatch):
+    """scatter·heatmap(밀도)도 빌드를 기다리지 않는다: 완성된 x 열까지 세어 보낸다."""
+    from webchart.application.density import fetch_tile_density
+
+    _ingest("density")
+    gate = _Gate(monkeypatch, after=20)
+    pyramid_jobs.schedule_pyramid_build("density", "x")
+    assert gate.reached.wait(10)
+    meta = get_dataset_meta("density")
+    assert meta.pyramid_builds["x"].density_max_level is not None
+    lattice = lattice_for(meta, "x", settings.tile_size)
+    y_range = YRange(-1.1, 1.1)
+
+    first = fetch_tile_density(meta, "x", "y", lattice, TileAddress(ZOOM, 0), 1, y_range)
+    last = fetch_tile_density(meta, "x", "y", lattice, TileAddress(ZOOM, 3), 1, y_range)
+    assert not first.is_partial
+    assert last.is_partial and last.source.endswith(":building")
+    assert last.density.counts.sum() == 0  # 완성 열 밖이라 아직 비어 있다
+
+    gate.release.set()
+    _wait_for_pyramid("density")
+    meta = get_dataset_meta("density")
+    final = fetch_tile_density(meta, "x", "y", lattice, TileAddress(ZOOM, 0), 1, y_range)
+    np.testing.assert_array_equal(final.density.counts, first.density.counts)
+    assert final.density.counts.sum() > 0

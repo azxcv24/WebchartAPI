@@ -107,6 +107,8 @@ class DensityPlan:
 
 # 빌드 중 진행 파일: 레벨마다 완성된(더 바뀌지 않는) 앞쪽 버킷 수 (int64, 레벨 0..max_level)
 PROGRESS_FILE = "progress.npy"
+# 밀도 레벨의 진행 파일: 레벨마다 완성된 앞쪽 x 열 수 (int64, 레벨 0..density_max_level)
+DENSITY_PROGRESS_FILE = "density_progress.npy"
 # 완성 구간을 위 레벨로 올리고 진행 파일에 적는 최소 간격 (초)
 PROGRESS_INTERVAL_S = 0.5
 
@@ -161,6 +163,11 @@ def build_pyramid(
         if density
         else {}
     )
+    density_files = (
+        _DensityFiles.create(storage_dir, density, list(densities), max_level)
+        if density and densities
+        else None
+    )
 
     previous_last_x = -np.inf
     published_at = time.monotonic()
@@ -179,26 +186,17 @@ def build_pyramid(
         if time.monotonic() - published_at >= PROGRESS_INTERVAL_S:
             # last_x가 든 버킷에는 다음 로우그룹의 행이 더 들어올 수 있어 그 앞까지만 완성이다
             done = int(np.clip(grid.index_of(np.array([last_x]))[0], 0, grid.bucket_count))
+            # 밀도부터 공개한다: 읽는 쪽은 버킷 진행으로 "빌드 중"을 판단한다
+            if density_files is not None:
+                density_files.publish(densities, done)
             _publish_complete(finest, levels, progress, done)
             published_at = time.monotonic()
+    if density_files is not None:
+        density_files.publish(densities, grid.bucket_count)
     _publish_complete(finest, levels, progress, grid.bucket_count)
     # 디스크 동기화(msync)는 하지 않는다. 다른 프로세스는 페이지 캐시로 바로 보고, 이전의
     # np.save도 동기화하지 않았다 (10억 행에서 동기화만 수 초였다).
-    del levels, progress, progress_map
-
-    # 밀도: counts[행, 열] → 열 우선(열마다 행 rows개가 연속)으로 저장해 x 구간을 연속으로 자른다
-    # 개수는 uint32로 저장한다 (셀 하나에 40억 점 미만). int64의 절반 크기다.
-    columns_major = {series: d.counts.T.astype(np.uint32) for series, d in densities.items()}
-    for level in range(density.max_level if density else -1, -1, -1):
-        _write_arrays(
-            density_dir(storage_dir, level),
-            {series: counts.reshape(-1) for series, counts in columns_major.items()},
-        )
-        if level > 0:
-            columns_major = {
-                series: counts.reshape(-1, 2, counts.shape[1]).sum(axis=1, dtype=np.uint32)
-                for series, counts in columns_major.items()
-            }
+    del levels, progress, progress_map, density_files
     return sum(path.stat().st_size for path in storage_dir.rglob("*.npy"))
 
 
@@ -249,6 +247,66 @@ class _LevelArrays:
             },
             maps=maps,
         )
+
+
+@dataclass(frozen=True, slots=True)
+class _DensityFiles:
+    """빌드 중인 밀도 레벨 파일과 진행 파일.
+
+    밀도는 열 우선(x 열마다 y 행 rows개가 연속)으로 저장해 x 구간을 연속으로 자른다.
+    개수는 uint32다 (셀 하나에 40억 점 미만, int64의 절반 크기).
+    """
+
+    levels: list[dict[str, npt.NDArray[np.uint32]]]
+    progress: npt.NDArray[np.int64]
+    rows: int
+    shift: int  # 최상세 버킷 레벨 - 밀도 최상세 레벨 (밀도 열 하나 = 최상세 버킷 2^shift개)
+    maps: list[np.memmap[Any, Any]]
+
+    @classmethod
+    def create(
+        cls, storage_dir: Path, plan: DensityPlan, series: list[str], max_level: int
+    ) -> "_DensityFiles":
+        maps: list[np.memmap[Any, Any]] = []
+
+        def new_array(path: Path, length: int, dtype: Any) -> npt.NDArray[Any]:
+            mapped = np.lib.format.open_memmap(path, mode="w+", dtype=dtype, shape=(length,))
+            maps.append(mapped)
+            return np.asarray(mapped)
+
+        levels = []
+        for level in range(plan.max_level + 1):
+            directory = density_dir(storage_dir, level)
+            directory.mkdir(parents=True)
+            levels.append(
+                {
+                    name: new_array(directory / f"{name}.npy", (1 << level) * plan.rows, np.uint32)
+                    for name in series
+                }  # fmt: skip
+            )
+        progress = new_array(storage_dir / DENSITY_PROGRESS_FILE, plan.max_level + 1, np.int64)
+        return cls(levels, progress, plan.rows, max_level - plan.max_level, maps)
+
+    def publish(self, densities: dict[str, DensityGrid], finest_done: int) -> None:
+        """최상세 버킷 [0, finest_done)이 완성됐다: 밀도 열 중 완성된 것을 쓰고 위 레벨로 올린다."""
+        rows, top = self.rows, len(self.levels) - 1
+        done = finest_done >> self.shift  # 열 하나의 최상세 버킷이 모두 완성돼야 완성이다
+        start = int(self.progress[top])
+        if done > start:
+            for name, density in densities.items():
+                counts = density.counts[:, start:done].T.astype(np.uint32)
+                self.levels[top][name][start * rows : done * rows] = counts.reshape(-1)
+            self.progress[top] = done
+        done = int(self.progress[top])
+        for level in range(top - 1, -1, -1):
+            start, stop = int(self.progress[level]), done // 2
+            if stop > start:
+                for name, parent in self.levels[level].items():
+                    child = self.levels[level + 1][name][2 * start * rows : 2 * stop * rows]
+                    pairs = child.reshape(-1, 2, rows).sum(axis=1, dtype=np.uint32)
+                    parent[start * rows : stop * rows] = pairs.reshape(-1)
+                self.progress[level] = stop
+            done = int(self.progress[level])
 
 
 def _publish_complete(
@@ -380,6 +438,10 @@ class PyramidReader:
         self.lattice = PixelLattice(XRange(info.domain_start, info.domain_end), tile_size_px=1)
         # 진행 파일은 빌드 프로세스가 고치는 공유 매핑이라 읽을 때마다 최신 값이다
         self._progress = open_array(self._dir / PROGRESS_FILE) if building else None
+        has_density = building and info.density_max_level is not None and info.density_y_ranges
+        self._density_progress = (
+            open_array(self._dir / DENSITY_PROGRESS_FILE) if has_density else None
+        )
 
     @property
     def is_partial(self) -> bool:
@@ -391,6 +453,12 @@ class PyramidReader:
         if self._progress is None:
             return 1 << level
         return int(self._progress[level])
+
+    def complete_density_columns(self, level: int) -> int:
+        """밀도 레벨의 앞쪽 몇 개 x 열이 완성됐는지. 완성된 피라미드는 레벨 전체다."""
+        if self._density_progress is None:
+            return 1 << level
+        return int(self._density_progress[level])
 
     def progress(self) -> float:
         """빌드 진행률 (최상세 레벨에서 완성된 버킷 비율, 0..1)."""
@@ -406,13 +474,21 @@ class PyramidReader:
         return self.info.density_max_level is not None and series in self.info.density_y_ranges
 
     def density(
-        self, level: int, series: str, grid: BucketGrid, y_low: float, y_high: float, rows: int
+        self,
+        level: int,
+        series: str,
+        grid: BucketGrid,
+        y_low: float,
+        y_high: float,
+        rows: int,
+        limit: int | None = None,
     ) -> tuple[DensityGrid, bool]:
         """밀도 레벨을 요청 격자(열 grid × 행 rows, y [y_low, y_high])로 다시 묶는다.
 
         반환: (밀도 격자, 정확 여부). 열 경계가 레벨 경계와 맞고, y범위가 피라미드와 같고,
         피라미드 행 수가 rows의 배수이면 정확하다. 아니면 셀 시작 위치 기준으로 배정하는
-        근사다 (경계에 걸친 셀 하나만큼 오차).
+        근사다 (경계에 걸친 셀 하나만큼 오차). limit을 주면 레벨의 x 열 [0, limit)만 읽는다
+        (빌드 중 완성 구간).
         """
         info = self.info
         assert info.density_max_level is not None
@@ -427,6 +503,8 @@ class PyramidReader:
         stop = int(
             np.clip(level_grid.index_of(np.array([grid.end]))[0] + 1, 0, level_grid.bucket_count)
         )
+        if limit is not None:
+            stop = max(first, min(stop, limit))
         cells = values[first * stored_rows : stop * stored_rows].reshape(-1, stored_rows)
 
         result = empty_density(grid, y_low, y_high, rows)
