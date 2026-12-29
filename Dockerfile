@@ -19,8 +19,10 @@ FROM python:3.11-slim
 
 WORKDIR /app
 
+# fonts-nanum: 차트 제목·축·범례의 한글 (기본 글꼴 DejaVu Sans에 없다)
 RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
+    fonts-nanum \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --system webchart \
     && useradd --system --gid webchart --home /app --shell /usr/sbin/nologin webchart \

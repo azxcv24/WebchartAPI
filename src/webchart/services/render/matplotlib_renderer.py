@@ -24,6 +24,7 @@ from typing import Protocol
 import matplotlib
 import numpy as np
 import pandas as pd
+from matplotlib import font_manager
 from matplotlib.axes import Axes
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.backends.backend_svg import FigureCanvasSVG
@@ -40,6 +41,21 @@ from webchart.services.render.painters import paint
 
 matplotlib.use("Agg")
 matplotlib.rcParams["path.simplify"] = False
+
+# 기본 글꼴(DejaVu Sans)에 없는 글자(한글 등)를 그릴 대체 글꼴. matplotlib은 font.family 목록을
+# 글자마다 차례로 찾는다. 설치된 것만 넣는다 (없는 이름은 렌더마다 경고를 남긴다).
+# Docker 이미지는 fonts-nanum을 넣는다.
+FALLBACK_FONTS = ("NanumGothic", "Noto Sans CJK KR", "Noto Sans KR", "Malgun Gothic", "AppleGothic")
+
+
+def _use_fallback_fonts() -> None:
+    installed = {font.name for font in font_manager.fontManager.ttflist}
+    fallbacks = [name for name in FALLBACK_FONTS if name in installed]
+    if fallbacks:
+        matplotlib.rcParams["font.family"] = ["DejaVu Sans", *fallbacks]
+
+
+_use_fallback_fonts()
 
 # 그림 해상도 기준. 1 inch = 100px (dpr 1)
 BASE_DPI = 100
