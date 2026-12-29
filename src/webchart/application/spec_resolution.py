@@ -259,16 +259,44 @@ def _find_ohlc(columns: list[str]) -> OhlcColumns | None:
 def _resolve_x_range(
     spec: ChartSpec, column: ColumnInfo, meta: DatasetMeta, notes: list[str]
 ) -> tuple[float, float] | None:
-    if spec.x_range_text is not None:
+    raw = spec.x_range_text if spec.x_range_text is not None else spec.x_axis.range
+    if raw is None:
+        return None
+    return fit_x_range(raw, column, meta, spec.x_axis.timezone, notes)
+
+
+def fit_x_range(
+    raw: Any, column: ColumnInfo, meta: DatasetMeta, timezone: str | None, notes: list[str]
+) -> tuple[float, float]:
+    """사용자가 준 x범위 → 정규 좌표. 숫자, 숫자 문자열, 날짜 문자열을 받는다.
+
+    시간 축에 준 숫자는 데이터 범위를 보고 epoch 단위(나노·마이크로·밀리·초)를 고른다.
+    """
+    values = _split_range(raw)
+    numbers = [_as_float(value) for value in values]
+    if numbers[0] is not None and numbers[1] is not None:
+        x_range = (numbers[0], numbers[1])
+        if x_range[1] <= x_range[0]:
+            raise InvalidChartSpecError(f"x범위의 끝이 시작보다 앞이다: {values[0]} ~ {values[1]}")
         if column.kind is not ColumnKind.TIME:
-            raise InvalidChartSpecError(
-                f"x 컬럼 `{column.name}`은 시간이 아니라 날짜 범위를 쓸 수 없다: "
-                f"{spec.x_range_text}"
-            )
-        return parse_time_range(spec.x_range_text, column, spec.x_axis.timezone, notes)
-    if spec.x_axis.range is None or column.kind is not ColumnKind.TIME:
-        return spec.x_axis.range
-    return _fit_epoch_unit(spec.x_axis.range, _domain(column, meta), notes)
+            return x_range
+        return _fit_epoch_unit(x_range, _domain(column, meta), notes)
+    if column.kind is not ColumnKind.TIME:
+        raise InvalidChartSpecError(
+            f"x 컬럼 `{column.name}`은 시간이 아니라 날짜 범위를 쓸 수 없다: {values}"
+        )
+    return parse_time_range(values, column, timezone, notes)
+
+
+def _as_float(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int | float):
+        return float(value)
+    try:
+        return float(str(value).replace("_", ""))
+    except ValueError:
+        return None
 
 
 def _domain(column: ColumnInfo, meta: DatasetMeta) -> tuple[float, float] | None:

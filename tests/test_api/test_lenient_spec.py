@@ -234,3 +234,11 @@ def test_shorthand_without_a_dataset():
 def test_unknown_kind_lists_supported_kinds():
     with pytest.raises(ValueError, match="쓸 수 있는 종류"):
         ChartSpec.model_validate({"dataset_id": "d", "kind": "pie"})
+
+
+def test_embed_image_takes_dates_for_x_range(client, sensors):
+    chart = client.post("/api/v1/charts", json={"dataset_id": sensors, "y": "load_pct"}).json()
+    url = f"/api/v1/charts/{chart['chart_id']}/image.png"
+    response = client.get(f"{url}?x0=2026-01-01T01:00&x1=2026-01-01T02:00&w=300")
+    assert response.status_code == 200, response.text
+    assert client.get(f"{url}?x0=yesterday-ish&x1=2026-01-01").status_code == 422

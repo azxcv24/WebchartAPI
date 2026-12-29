@@ -37,6 +37,7 @@ from webchart.application.embed_tokens import (
     request_origin,
     revoke_token,
 )
+from webchart.application.spec_resolution import fit_x_range
 from webchart.application.static_chart import RenderedChart, render_static_chart
 from webchart.application.tiles import (
     FramePlan,
@@ -328,28 +329,42 @@ def _cached_response(
     return response
 
 
+def _embed_x_range(spec: ChartSpec, meta: DatasetMeta, x0: str, x1: str) -> tuple[float, float]:
+    column = next((c for c in meta.columns if c.name == spec.x_axis.column), None)
+    if column is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "x column not found")
+    try:
+        return fit_x_range([x0, x1], column, meta, spec.x_axis.timezone, [])
+    except WebchartError as error:
+        raise webchart_error_to_http(error) from error
+
+
 @embed_router.get("/{chart_id}/image.{extension}")
 async def chart_image(
     request: Request,
     chart_id: str,
     extension: ImageFormat,
-    x0: float | None = None,
-    x1: float | None = None,
+    x0: Annotated[str | None, Query(max_length=64)] = None,
+    x1: Annotated[str | None, Query(max_length=64)] = None,
     w: Annotated[int | None, Query(ge=64, le=8192)] = None,
     h: Annotated[int | None, Query(ge=64, le=8192)] = None,
     token: str | None = None,
 ) -> Response:
-    """등록된 차트를 이미지 하나로 (`<img src>` 임베드). x0/x1은 정규 좌표 x범위."""
+    """등록된 차트를 이미지 하나로 (`<img src>` 임베드).
+
+    x0/x1은 x범위다. 정규 좌표 숫자, 시간 축이면 날짜 문자열("2026-01-15")이나 epoch 초도 받는다.
+    """
     spec, via, _ = _authorize_embed(request, chart_id, token)
+    meta = await run_interactive(get_dataset_meta, spec.dataset_id)
     overrides: dict[str, Any] = {"format": extension}
     if w is not None:
         overrides["width"] = w
     if h is not None:
         overrides["height"] = h
     if x0 is not None and x1 is not None:
-        overrides["x_axis"] = spec.x_axis.model_copy(update={"range": (x0, x1)})
+        x_range = _embed_x_range(spec, meta, x0, x1)
+        overrides["x_axis"] = spec.x_axis.model_copy(update={"range": x_range})
     spec = spec.model_copy(update=overrides)
-    meta = await run_interactive(get_dataset_meta, spec.dataset_id)
     etag = hashlib.sha256(
         f"{chart_id}:{meta.data_version}:{meta.generation}:{x0}:{x1}:{w}:{h}:{extension.value}".encode()
     ).hexdigest()[:24]
