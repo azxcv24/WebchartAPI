@@ -4,6 +4,7 @@
 """
 
 import logging
+import re
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -32,8 +33,19 @@ except ImportError:  # pragma: no cover - Windows: 워커 하나로 돌린다 (�
 logger = logging.getLogger("webchart.data.access")
 
 
-def _dataset_dir(dataset_id: str) -> Path:
+# 데이터셋 ID 형식. 서버가 만드는 ID는 UUID다. 경로 조각으로 쓰므로 `.`·`/`를 막는다
+# (`..`이면 데이터 디렉터리 전체를 가리킨다).
+_DATASET_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+
+
+def dataset_dir(dataset_id: str) -> Path:
+    """데이터셋 디렉터리. 형식에 맞지 않는 ID는 없는 데이터셋으로 본다."""
+    if not _DATASET_ID.match(dataset_id):
+        raise DatasetNotFoundError(dataset_id)
     return settings.data_dir / "datasets" / dataset_id
+
+
+_dataset_dir = dataset_dir
 
 
 _update_locks: dict[str, threading.Lock] = {}

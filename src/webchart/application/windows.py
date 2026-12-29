@@ -22,6 +22,7 @@ x범위를 지정하지 않은 정적 렌더는 snap_auto_view로 자동 범위�
 결과에는 정확 여부(exact)와 출처(source)가 붙어 응답 헤더까지 전달된다 (P3).
 """
 
+import hashlib
 import logging
 import math
 from dataclasses import dataclass
@@ -124,7 +125,23 @@ def lattice_for(meta: DatasetMeta, x_column: str, tile_size_px: int) -> PixelLat
 
 
 def pyramid_dir(dataset_id: str, x_column: str) -> Path:
-    return settings.data_dir / "datasets" / dataset_id / "pyramid" / x_column
+    """x 컬럼 하나의 피라미드 디렉터리.
+
+    컬럼 이름은 사용자 데이터에서 오므로 그대로 경로 조각으로 쓸 수 없는 이름(`..`, `/` 포함 등)은
+    해시로 바꾼다. 그렇지 않으면 빌드 뒤 옛 저장본 정리가 데이터셋 밖을 지울 수 있다.
+    평범한 이름은 이전 버전과 같은 경로를 쓴다 (기존 피라미드를 그대로 읽는다).
+    """
+    from webchart.services.data.access import dataset_dir
+
+    base = dataset_dir(dataset_id) / "pyramid"
+    if x_column in ("", ".", "..") or any(c in x_column for c in "/\\\0") or len(x_column) > 200:
+        name = "_h_" + hashlib.sha256(x_column.encode("utf-8")).hexdigest()[:24]
+    else:
+        name = x_column
+    path = base / name
+    if path.parent != base:  # 방어: 어떤 경우에도 pyramid/ 바로 아래여야 한다
+        raise ValueError(f"잘못된 피라미드 경로: {x_column!r}")
+    return path
 
 
 def usable_pyramid(
