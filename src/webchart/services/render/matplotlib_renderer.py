@@ -31,12 +31,12 @@ from matplotlib.figure import Figure
 from PIL import Image
 
 from webchart.domain.geometry import XRange
-from webchart.domain.projection import Polyline
+from webchart.domain.projection import Polyline, Stems
 from webchart.domain.ticks import Tick
 from webchart.domain.y_range import YRange
 from webchart.models.chart import AxisName, ChartSpec, ImageFormat, LayerKind, LayerSpec
 from webchart.services.data.x_domain import to_canonical
-from webchart.services.render.painters import layer_color, paint
+from webchart.services.render.painters import paint
 
 matplotlib.use("Agg")
 matplotlib.rcParams["path.simplify"] = False
@@ -111,15 +111,29 @@ def paint_chart(
     return MatplotlibRenderer().render_chart(spec, drawings, x_view, y_ranges, ticks)
 
 
+# 원본 행을 집계 없이 그대로 그릴 수 있는 레이어 (오라클 정답)
+_RAW_POLYLINE_KINDS = frozenset({LayerKind.LINE, LayerKind.AREA, LayerKind.STEP})
+
+
 def raw_drawings(spec: ChartSpec, data: pd.DataFrame) -> list[PaintItem]:
-    """원본 DataFrame 전체를 집계 없이 그릴 레이어들 (line, area만, 오라클 정답·소량 데이터용)."""
+    """원본 DataFrame 전체를 집계 없이 그릴 레이어들 (오라클 정답·소량 데이터용).
+
+    line, area, step은 모든 행을 잇는 꺾은선, stem은 모든 행의 세로선이다. 집계 경로와 같은
+    페인터로 그리므로 (step의 계단, stem의 기준선 포함) 투영만 다르고 그리기는 같다.
+    """
     x = to_canonical(data[spec.x_axis.column])
     drawings = []
     for layer in spec.layers:
-        if layer.kind not in (LayerKind.LINE, LayerKind.AREA):
-            raise ValueError(f"원본 직접 그리기는 line/area만 지원한다: {layer.kind.value}")
         y = data[layer.data_columns[0]].to_numpy(dtype=np.float64, na_value=np.nan)
-        drawings.append(PaintItem(layer, Polyline(x, y)))
+        if layer.kind in _RAW_POLYLINE_KINDS:
+            drawings.append(PaintItem(layer, Polyline(x, y)))
+        elif layer.kind == LayerKind.STEM:
+            valid = ~np.isnan(y)
+            drawings.append(PaintItem(layer, Stems(x[valid], y[valid], layer.baseline)))
+        else:
+            raise ValueError(
+                f"원본 직접 그리기는 line/area/step/stem만 지원한다: {layer.kind.value}"
+            )
     return drawings
 
 
@@ -244,7 +258,7 @@ def _axes_by_name(main: Axes, drawings: Sequence[Drawing]) -> dict[AxisName, Axe
 def _paint_all(axes: dict[AxisName, Axes], drawings: Sequence[Drawing]) -> None:
     for index, drawing in enumerate(drawings):
         target = axes.get(drawing.layer.axis, axes["y"])
-        paint(target, drawing.shape, drawing.layer, layer_color(drawing.layer, index))
+        paint(target, drawing.shape, drawing.layer, index)
 
 
 def _snapped_subplot_px(width: int, height: int) -> tuple[int, int, int, int]:

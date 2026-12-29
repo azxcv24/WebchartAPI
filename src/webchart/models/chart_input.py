@@ -186,6 +186,8 @@ _CHART_Y_KEYS = ("y", "y_column", "columns", "values", "value", "series_columns"
 _CHART_KIND_KEYS = ("kind", "type", "chart", "chart_kind", "chart_type")
 _OHLC_ORDER = ("open", "high", "low", "close")
 _OHLC_KINDS = frozenset({"candlestick", "ohlc"})
+# 컬럼 여러 개를 한 레이어의 `columns`로 받는 종류 (models/chart.py MULTI_COLUMN_LAYER_KINDS)
+_MULTI_COLUMN_KINDS = frozenset({"range", "stacked_bar", "stacked_area"})
 
 
 def resolve_kind(value: Any, valid: Collection[str]) -> Any:
@@ -269,20 +271,31 @@ def lenient_layer(data: Any, default_kind: str = "line") -> Any:
 
 
 def _put_columns(layer: dict[str, Any], columns: list[str]) -> None:
-    """레이어 하나에 컬럼 목록을 넣는다. 4개면 OHLC로 본다 (캔들·OHLC 종류일 때)."""
-    if len(columns) == 4 and _is_ohlc_kind(layer.get("kind")):
+    """레이어 하나에 컬럼 목록을 넣는다.
+
+    캔들·OHLC에 4개면 시가·고가·저가·종가, 여러 컬럼 종류(range, 누적)면 `columns`,
+    그 밖은 `column`.
+    """
+    kind = layer.get("kind")
+    if len(columns) == 4 and _in_family(kind, _OHLC_KINDS):
         layer["ohlc"] = dict(zip(_OHLC_ORDER, columns, strict=True))
-    elif len(columns) == 1:
-        layer["column"] = columns[0]
+    elif _in_family(kind, _MULTI_COLUMN_KINDS) or len(columns) > 1:
+        layer["columns"] = columns  # 여러 컬럼을 받지 않는 종류면 검증 오류로 알린다
     else:
-        layer["columns"] = columns  # 여러 컬럼을 받는 종류(누적 등)나 검증 오류로 넘긴다
+        layer["column"] = columns[0]
 
 
-def _is_ohlc_kind(kind: Any) -> bool:
+def _in_family(kind: Any, family: frozenset[str]) -> bool:
+    """종류(별칭 포함)가 family 중 하나인지. 별칭의 첫 후보로 판단한다."""
+    if hasattr(kind, "value"):
+        kind = kind.value
     if not isinstance(kind, str):
         return False
     token = normalized_token(kind)
-    return token in _OHLC_KINDS or bool(_OHLC_KINDS & set(_KIND_ALIASES.get(token, ())))
+    if token in {normalized_token(k) for k in family}:
+        return True
+    candidates = _KIND_ALIASES.get(token, ())
+    return bool(candidates) and candidates[0] in family
 
 
 def lenient_chart(
@@ -296,8 +309,8 @@ def lenient_chart(
     _fix_field_typos(spec, fields, notes)
 
     kind = _pop_kind(spec, kinds, v1_kinds)
-    if kind is not None:
-        spec["auto_kind"] = kind
+    if kind is not None and kind not in v1_kinds:
+        spec["auto_kind"] = kind  # chart_type(v1)에 없는 종류만 따로 넘긴다
     default_kind = kind or "line"
 
     _fix_x(spec, notes)
@@ -352,11 +365,18 @@ def _fix_field_typos(spec: dict[str, Any], fields: Collection[str], notes: list[
 def _pop_kind(
     spec: dict[str, Any], kinds: Collection[str], v1_kinds: Collection[str]
 ) -> str | None:
+    """종류 줄임 표기(kind, type, chart)나 chart_type → 실제 종류. 둘 다 없으면 None.
+
+    v1 종류면 chart_type에 넣는다. 그래야 저장했다 다시 읽은 명세(chart_type이 늘 들어 있다)와
+    처음 명세가 같다.
+    """
     raw = None
     for key in _CHART_KIND_KEYS:
-        if key in spec:
+        if key in spec and key != "chart_type":
             value = spec.pop(key)
             raw = raw if raw is not None else value
+    if raw is None:
+        raw = spec.get("chart_type")
     if raw is None:
         return None
     if hasattr(raw, "value"):  # 이미 Enum
@@ -364,6 +384,8 @@ def _pop_kind(
     kind = resolve_kind(raw, kinds)
     if kind in v1_kinds:
         spec["chart_type"] = kind
+    else:
+        spec.pop("chart_type", None)
     return str(kind)
 
 
@@ -448,7 +470,7 @@ def _has_v1_y(spec: dict[str, Any]) -> bool:
 
 
 def _layers_from_shorthand(spec: dict[str, Any], kind: str) -> list[dict[str, Any]]:
-    """`y`, `y2` 줄임 표기 → 레이어. 캔들에 컬럼 4개면 OHLC 레이어 하나."""
+    """`y`, `y2` 줄임 표기 → 레이어. 캔들에 컬럼 4개면 OHLC, range·누적이면 레이어 하나."""
     layers: list[dict[str, Any]] = []
     for axis, keys in (("y", _CHART_Y_KEYS), ("y2", ("y2", "y2_column"))):
         columns: list[str] = []
@@ -458,10 +480,12 @@ def _layers_from_shorthand(spec: dict[str, Any], kind: str) -> list[dict[str, An
                 break
         if not columns:
             continue
-        if len(columns) == 4 and _is_ohlc_kind(kind):
+        if len(columns) == 4 and _in_family(kind, _OHLC_KINDS):
             layers.append(
                 {"kind": kind, "ohlc": dict(zip(_OHLC_ORDER, columns, strict=True)), "axis": axis}
             )
+        elif _in_family(kind, _MULTI_COLUMN_KINDS):
+            layers.append({"kind": kind, "columns": columns, "axis": axis})
         else:
             layers.extend({"kind": kind, "column": column, "axis": axis} for column in columns)
     return layers

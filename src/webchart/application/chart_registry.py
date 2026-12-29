@@ -21,7 +21,8 @@ class ChartNotFoundError(WebchartError):
 
 
 def chart_id_of(spec: ChartSpec) -> str:
-    canonical = json.dumps(spec.model_dump(mode="json"), sort_keys=True)
+    # 기본값인 필드는 빼고 해시한다: 명세에 필드가 늘어도 같은 차트는 같은 ID다
+    canonical = json.dumps(spec.model_dump(mode="json", exclude_defaults=True), sort_keys=True)
     return hashlib.sha256(canonical.encode()).hexdigest()[:CHART_ID_LENGTH]
 
 

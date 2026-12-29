@@ -23,9 +23,14 @@
   <label>y 컬럼 <select id="y-column"></select></label>
   <label>레이어
     <select id="kind">
-      <option>line</option><option>area</option><option>band</option><option>bar</option>
-      <option>candlestick</option><option>scatter</option><option>heatmap</option>
+      <option>line</option><option>area</option><option>step</option><option>band</option>
+      <option>range</option><option>bar</option><option>stem</option>
+      <option>stacked_bar</option><option>stacked_area</option>
+      <option>candlestick</option><option>ohlc</option><option>scatter</option><option>heatmap</option>
     </select>
+  </label>
+  <label>추가 컬럼 (range·stacked)
+    <select id="more-columns" multiple size="2"></select>
   </label>
   <label>y범위
     <select id="y-policy">
@@ -71,17 +76,35 @@ async function loadSchema() {
   const numeric = schema.filter((c) => c.kind === "numeric").map((c) => c.name);
   fill($("x-column"), axes);
   fill($("y-column"), numeric);
+  fill($("more-columns"), numeric);
   fill($("y2-column"), numeric, [new Option("없음", "")]);
 }
 
 $("dataset").addEventListener("change", loadSchema);
 $("api-key").addEventListener("change", loadDatasets);
 
-$("setup").addEventListener("submit", async (event) => {
+// 고른 레이어 종류의 명세. range는 [y 컬럼, 추가 컬럼 하나], stacked는 [y 컬럼, 추가 컬럼들...]
+function primaryLayer() {
+  const kind = $("kind").value;
+  const column = $("y-column").value;
+  const more = [...$("more-columns").selectedOptions].map((o) => o.value).filter((c) => c !== column);
+  if (kind === "range") {
+    if (!more.length) throw new Error("range는 추가 컬럼을 하나 더 골라야 한다 (아래·위 두 컬럼)");
+    return { kind, columns: [column, more[0]] };
+  }
+  if (kind.startsWith("stacked_")) return { kind, columns: [column, ...more] };
+  return { kind, column };
+}
+
+$("setup").addEventListener("submit", (event) => {
   event.preventDefault();
+  openChart().catch((error) => ($("status").textContent = String(error)));
+});
+
+async function openChart() {
   const datasetId = $("dataset").value;
   const x = schema.find((c) => c.name === $("x-column").value);
-  const layers = [{ kind: $("kind").value, column: $("y-column").value }];
+  const layers = [primaryLayer()];
   if ($("y2-column").value) layers.push({ kind: "bar", column: $("y2-column").value, agg: "sum", axis: "y2", style: { opacity: 0.4 } });
   const domain = [x.min_numeric, x.max_numeric];
   const session = await api("/api/v1/sessions", {
@@ -113,7 +136,7 @@ $("setup").addEventListener("submit", async (event) => {
       `프레임 #${end.req_id}: 타일 ${end.sent}장 (캐시 ${end.cached}), ${end.elapsed_ms.toFixed(0)} ms, ` +
       `exact=${end.exact}, 줌 ${chart.zoom}, 차트 DOM 노드 ${nodes}개${building}`;
   };
-});
+}
 
 loadDatasets().catch((error) => ($("status").textContent = String(error)));
 </script>

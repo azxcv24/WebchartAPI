@@ -42,12 +42,18 @@ WebchartAPI는 이 "원본과 같은 그림"을 약속으로 삼는다.
 | 레이어 | 픽셀(또는 구간)마다 남기는 값 | 보장 |
 |---|---|---|
 | `line`, `area` | 첫 점·최솟값·최댓값·끝 점 (M4) | 원본을 모두 그린 그림과 같다 |
+| `step` (`pre` / `post` / `mid`) | M4 점 + 결측 앞뒤로 이어지는 계단 끝 | 원본 계단을 모두 그린 그림과 같다 |
+| `stem` | 기준선에서 가장 먼 위·아래 점 (열마다 최솟값·최댓값) | 원본 줄기를 모두 그린 그림과 같다 |
 | `band` | 최솟값 ~ 최댓값 | 열마다 원본과 같은 값 |
+| `range` | 두 컬럼(아래, 위)을 합친 최솟값 ~ 최댓값 | 열마다 원본과 같은 값 |
 | `bar` | 구간의 sum / mean / count / min / max | 구간 원본 행의 정확한 집계 |
-| `candlestick` | 구간 OHLC (가격 컬럼 하나 또는 OHLC 컬럼 네 개) | 정확 |
+| `stacked_bar`, `stacked_area` | 컬럼마다 구간 집계를 쌓는다 | 구간 원본 행의 정확한 집계 |
+| `candlestick`, `ohlc` | 구간 OHLC (가격 컬럼 하나 또는 OHLC 컬럼 네 개) | 정확 |
 | `scatter`, `heatmap` | 픽셀마다 점 개수 (2D 밀도, linear / log / eq_hist) | 개수가 원본과 같다 |
 
 레이어는 여러 개를 겹치고, 오른쪽 축(`y2`)을 따로 쓸 수 있다. 시간축 눈금은 지정한 시간대의 벽시계에 맞춘다.
+`area`, `bar`, `stem`은 `baseline`(기본 0)에서부터 그리고, `style.negative_color`를 주면 기준선 아래를 그 색으로 칠한다.
+`stacked_bar`는 양수는 위로, 음수는 아래로 쌓고, `stacked_area`는 결측을 0으로 보고 차례로 쌓는다.
 
 <sub>첫 그림(1억 행 전체)은 원본 읽기 예산(기본 2,000만 행)을 넘어서 미리 집계한 피라미드로 그렸다. x범위를 정하지 않으면 자동 범위를 피라미드 칸 경계에 1픽셀 미만으로 맞추므로, 원본을 다시 읽지 않고도 정확하다. x범위를 직접 정했는데 예산을 넘으면 가장 세밀한 칸 하나 폭 이내의 근사가 될 수 있고, 그때는 응답 헤더에 `X-Webchart-Exact: false`로 표시된다. 인터랙티브 타일은 항상 정확하다.</sub>
 
@@ -126,9 +132,23 @@ curl -X POST http://localhost:8000/api/v1/charts/9b1e…/embed-tokens -H 'Conten
 }
 ```
 
+레이어 종류별 예시:
+
+```jsonc
+{ "kind": "step", "column": "state", "step": "post" }          // pre | post(기본) | mid
+{ "kind": "stem", "column": "event", "baseline": 0, "style": { "negative_color": "#d62728" } }
+{ "kind": "range", "columns": ["low", "high"] }                  // [아래, 위] 두 컬럼
+{ "kind": "stacked_bar", "columns": ["cpu", "io", "net"], "agg": "sum", "group_px": 8,
+  "style": { "colors": ["#4c72b0", "#dd8452", "#55a868"] } }
+{ "kind": "stacked_area", "columns": ["cpu", "io"], "agg": "mean" }   // group_px 기본 1
+{ "kind": "ohlc", "column": "price", "group_px": 16 }          // 또는 "ohlc": {"open": …, "high": …, "low": …, "close": …}
+{ "kind": "bar", "column": "pnl", "agg": "sum", "baseline": 0, "style": { "negative_color": "#d62728" } }
+{ "kind": "area", "column": "temp", "baseline": 20, "style": { "negative_color": "#4c72b0" } }
+```
+
 - y범위 정책: `global`(전체 데이터 기준, 캐시 효율 최고), `viewport`(보이는 구간), `fixed`(`range` 지정)
 - 시간대: ① `x_axis.timezone` ② 컬럼에 저장된 시간대 ③ 시간대 없는 컬럼은 저장된 값 그대로
-- 이전 형식(`chart_type`, `y_columns`)도 받는다. 자동으로 레이어로 바뀐다.
+- 이전 형식(`chart_type`, `y_columns`)도 받는다. 자동으로 레이어로 바뀐다. `chart_type`에도 새 종류 이름을 쓸 수 있고, `range`·`stacked_*`는 `y_columns`를 한 레이어의 `columns`로 쓴다.
 
 ---
 

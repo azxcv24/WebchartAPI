@@ -5,8 +5,8 @@
 정책
 - FIXED: 사용자가 지정한 범위
 - GLOBAL: 데이터셋 전체 y 최솟값·최댓값(인제스트 통계). 줌·이동에도 변하지 않는다.
-  단, bar 레이어가 있는 축은 막대 값(sum 등)이 줌에 따라 달라 통계로 알 수 없으므로
-  VIEWPORT로 계산한다.
+  단, 구간 집계 레이어(bar, stacked_bar, stacked_area)가 있는 축은 값(sum, 쌓은 합 등)이
+  줌에 따라 달라 통계로 알 수 없으므로 VIEWPORT로 계산한다.
 - VIEWPORT: 보이는 구간을 실제로 집계·투영한 값의 범위
 """
 
@@ -15,7 +15,13 @@ from collections.abc import Callable
 from webchart.application.layers import axis_value_bounds
 from webchart.application.windows import WindowSet
 from webchart.domain.y_range import YRange, YRangePolicy
-from webchart.models.chart import AxisName, ChartSpec, LayerKind, YAxisSpec
+from webchart.models.chart import (
+    AGGREGATE_LAYER_KINDS,
+    BASELINE_LAYER_KINDS,
+    AxisName,
+    ChartSpec,
+    YAxisSpec,
+)
 from webchart.models.dataset import DatasetMeta
 
 # 데이터가 없어 범위를 정할 수 없을 때
@@ -61,7 +67,7 @@ def resolve_y_ranges(
                 raise ValueError(f"{name}축 정책이 fixed인데 range가 없다")
             ranges[name] = YRange(*axis.range)
             continue
-        if policy is YRangePolicy.GLOBAL and not _has_bars(spec, name):
+        if policy is YRangePolicy.GLOBAL and not _has_aggregates(spec, name):
             resolved = global_range(meta, spec, name)
             if resolved is not None:
                 ranges[name] = resolved
@@ -89,13 +95,13 @@ def global_range(meta: DatasetMeta, spec: ChartSpec, axis: AxisName) -> YRange |
                 return None
             lows.append(column.min_numeric)
             highs.append(column.max_numeric)
-        if layer.kind == LayerKind.AREA:
-            lows.append(0.0)
-            highs.append(0.0)
+        if layer.kind in BASELINE_LAYER_KINDS:
+            lows.append(layer.baseline)
+            highs.append(layer.baseline)
     if not lows:
         return None
     return YRange.autoscaled(min(lows), max(highs))
 
 
-def _has_bars(spec: ChartSpec, axis: AxisName) -> bool:
-    return any(layer.axis == axis and layer.kind == LayerKind.BAR for layer in spec.layers)
+def _has_aggregates(spec: ChartSpec, axis: AxisName) -> bool:
+    return any(layer.axis == axis and layer.kind in AGGREGATE_LAYER_KINDS for layer in spec.layers)

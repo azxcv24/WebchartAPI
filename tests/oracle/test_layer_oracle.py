@@ -1,8 +1,10 @@
-"""band·bar·candlestick·밀도 레이어 오라클 (계획 문서 8장).
+"""band·range·bar·stacked·candlestick·ohlc·밀도 레이어 오라클 (계획 문서 8장).
 
 정의
-- band / candlestick: 픽셀 열(또는 캔들 구간)별 min·max(·first·last)가 원본과 같다
+- band / candlestick / ohlc: 픽셀 열(또는 캔들 구간)별 min·max(·first·last)가 원본과 같다
+- range: 픽셀 열별 두 컬럼을 합친 min·max가 원본과 같다
 - bar: 막대 값 = 그 x 구간 원본 행의 집계값 (부동소수 오차 허용)
+- stacked_bar / stacked_area: 조각 값 = 컬럼별 구간 집계값, 쌓은 위치 = 그 합 (부동소수 오차 허용)
 - density: 픽셀별 점 개수가 원본을 같은 경계로 센 값과 같다
 
 정답은 pandas/numpy로 원본 행을 직접 묶어 계산한다 (파이프라인 코드를 쓰지 않는다).
@@ -24,7 +26,7 @@ from webchart.application.tiles import (
 from webchart.application.windows import lattice_for
 from webchart.config import settings
 from webchart.domain.geometry import BucketGrid, TileAddress
-from webchart.domain.projection import Band, Bars, Candles, DensityGrid
+from webchart.domain.projection import Band, Bars, Candles, DensityGrid, Stacks
 from webchart.models.chart import AxisConfig, ChartSpec, LayerSpec, OhlcColumns
 from webchart.services.data.access import get_dataset_meta
 from webchart.services.data.x_domain import to_canonical
@@ -100,10 +102,72 @@ async def test_bar_values_equal_exact_aggregate(frame, agg):
     assert len(bars) == 512 // 16
 
 
-async def test_price_candles_are_first_max_min_last(frame):
+@pytest.mark.parametrize("with_pyramid", [False, True], ids=["raw", "pyramid"])
+async def test_range_matches_per_column_extremes_of_both_columns(frame, with_pyramid):
+    """range: 픽셀 열마다 두 컬럼을 합친 [min, max]. 아래·위를 바꿔 넣어도 같은 띠."""
+    ingest(frame, "range")
+    if with_pyramid:
+        build_pyramid("range", X_COLUMN, columns=DATA.y_columns)
+    meta = get_dataset_meta("range")
+
+    for columns in (["s0", "s1"], ["s1", "s0"]):
+        spec = _spec("range", LayerSpec(kind="range", columns=columns))
+        _, drawn, grid = _tile(meta, spec, zoom=1, index=1)
+        band = drawn.drawings[0].shape
+        assert isinstance(band, Band) and drawn.is_exact
+        low = _naive_groups(frame, "s0", grid)["y"].agg(["min", "max"])
+        high = _naive_groups(frame, "s1", grid)["y"].agg(["min", "max"])
+        both = low.join(high, how="inner", lsuffix="_0", rsuffix="_1")  # 두 컬럼 모두 값이 있는 열
+        columns_px = np.round((band.left_x - grid.origin) / grid.bucket_width).astype(int)
+
+        assert list(columns_px) == list(both.index)
+        np.testing.assert_array_equal(band.low, both[["min_0", "min_1"]].min(axis=1).to_numpy())
+        np.testing.assert_array_equal(band.high, both[["max_0", "max_1"]].max(axis=1).to_numpy())
+
+
+@pytest.mark.parametrize("with_pyramid", [False, True], ids=["raw", "pyramid"])
+@pytest.mark.parametrize("kind", ["stacked_bar", "stacked_area"])
+@pytest.mark.parametrize("agg", ["sum", "mean"])
+async def test_stacked_pieces_are_exact_aggregates(frame, kind, agg, with_pyramid):
+    """조각 높이 = 컬럼별 구간 집계값. stacked_bar는 양수를 위로·음수를 아래로 따로 쌓고,
+    stacked_area는 순서대로 더한다. 값이 없는 컬럼은 0으로 쌓는다."""
+    dataset_id = f"stacked-{kind}-{agg}-{with_pyramid}"
+    ingest(frame, dataset_id)
+    if with_pyramid:
+        build_pyramid(dataset_id, X_COLUMN, columns=DATA.y_columns)
+    meta = get_dataset_meta(dataset_id)
+    layer = LayerSpec(kind=kind, columns=["s0", "s1"], agg=agg, group_px=16)
+    spec = _spec(dataset_id, layer)
+
+    _, drawn, grid = _tile(meta, spec, zoom=0)
+    stacks = drawn.drawings[0].shape
+    assert isinstance(stacks, Stacks) and drawn.is_exact
+    per_column = [
+        _naive_groups(frame, column, grid, group=16)["y"].agg(agg) for column in ("s0", "s1")
+    ]
+    expected = pd.concat(per_column, axis=1).fillna(0.0).to_numpy()  # 값 없는 컬럼은 0
+    groups = np.round((stacks.left_x - grid.origin) / (16 * grid.bucket_width)).astype(int)
+    assert list(groups) == list(pd.concat(per_column, axis=1).index)
+
+    np.testing.assert_allclose(stacks.top - stacks.bottom, expected, rtol=1e-9, atol=1e-12)
+    if kind == "stacked_area":
+        np.testing.assert_allclose(stacks.top, np.cumsum(expected, axis=1), rtol=1e-9)
+    else:
+        for sign in (1, -1):
+            signed = np.where(sign * expected > 0, expected, 0.0)
+            tops = np.cumsum(signed, axis=1)
+            picked = sign * expected > 0
+            np.testing.assert_allclose(stacks.top[picked], tops[picked], rtol=1e-9)
+    # 조각은 끊김 없이 이어진다: 같은 부호의 다음 조각은 앞 조각 끝에서 시작한다
+    if kind == "stacked_area":
+        np.testing.assert_array_equal(stacks.bottom[:, 1], stacks.top[:, 0])
+
+
+@pytest.mark.parametrize("kind", ["candlestick", "ohlc"])
+async def test_price_candles_are_first_max_min_last(frame, kind):
     ingest(frame, "candles")
     meta = get_dataset_meta("candles")
-    spec = _spec("candles", LayerSpec(kind="candlestick", column="s0", group_px=8))
+    spec = _spec("candles", LayerSpec(kind=kind, column="s0", group_px=8))
 
     _, drawn, grid = _tile(meta, spec, zoom=2, index=2)
     candles = drawn.drawings[0].shape
@@ -116,7 +180,8 @@ async def test_price_candles_are_first_max_min_last(frame):
     np.testing.assert_array_equal(candles.close, groups.last().to_numpy())
 
 
-async def test_prebuilt_ohlc_columns_merge_correctly():
+@pytest.mark.parametrize("kind", ["candlestick", "ohlc"])
+async def test_prebuilt_ohlc_columns_merge_correctly(kind):
     rows = 50_000
     rng = np.random.default_rng(3)
     close = np.cumsum(rng.normal(0, 1, rows))
@@ -128,7 +193,7 @@ async def test_prebuilt_ohlc_columns_merge_correctly():
     ingest(ohlc, "ohlc")
     build_pyramid("ohlc", X_COLUMN)
     meta = get_dataset_meta("ohlc")
-    layer = LayerSpec(kind="candlestick", ohlc=OhlcColumns(open="o", high="h", low="l", close="c"))
+    layer = LayerSpec(kind=kind, ohlc=OhlcColumns(open="o", high="h", low="l", close="c"))
 
     _, drawn, grid = _tile(meta, _spec("ohlc", layer), zoom=0)
     candles = drawn.drawings[0].shape
@@ -182,7 +247,12 @@ async def test_tiles_stitch_into_one_strip_for_every_layer(frame):
     spec = _spec(
         "seams",
         LayerSpec(kind="band", column="s1"),
-        LayerSpec(kind="bar", column="s0", agg="mean"),
+        LayerSpec(kind="range", columns=["s0", "s1"], style={"opacity": 0.3}),
+        LayerSpec(kind="bar", column="s0", agg="mean", baseline=0.5),
+        LayerSpec(kind="stacked_bar", columns=["s0", "s1"], agg="mean", axis="y2"),
+        LayerSpec(kind="stacked_area", columns=["s0", "s1"], agg="max", axis="y2"),
+        LayerSpec(kind="ohlc", column="s1", group_px=16),
+        LayerSpec(kind="stem", column="s1", baseline=-1.0),
         LayerSpec(kind="line", column="s0"),
     )
     zoom = 2
@@ -211,14 +281,35 @@ async def test_tiles_stitch_into_one_strip_for_every_layer(frame):
 
 
 def _merge_drawings(parts):
+    """타일마다 투영한 도형을 하나로 잇는다 (배열 필드는 이어 붙이고, 기준선 같은 값은 그대로)."""
     from dataclasses import fields, replace
 
     first = parts[0]
     shape = first.shape
     merged_fields = {
-        f.name: np.concatenate([getattr(p.shape, f.name) for p in parts]) for f in fields(shape)
+        f.name: (
+            np.concatenate([getattr(p.shape, f.name) for p in parts])
+            if isinstance(getattr(shape, f.name), np.ndarray)
+            else getattr(shape, f.name)
+        )
+        for f in fields(shape)
     }
     return replace(first, shape=type(shape)(**merged_fields))
+
+
+async def test_bar_baseline_is_part_of_the_bars_and_the_y_range(frame):
+    """bar의 기준선: 막대가 기준선에서 시작하고, VIEWPORT y범위가 기준선을 포함한다."""
+    ingest(frame, "baseline")
+    meta = get_dataset_meta("baseline")
+    far_below = float(frame["s0"].min()) - 10
+    spec = _spec("baseline", LayerSpec(kind="bar", column="s0", agg="max", baseline=far_below))
+    spec.axes["y"] = spec.axis("y").model_copy(update={"range_policy": "viewport"})
+
+    request, drawn, _ = _tile(meta, spec, zoom=0)
+    bars = drawn.drawings[0].shape
+    assert isinstance(bars, Bars) and bars.baseline == far_below
+    y_range = request.y_ranges["y"]
+    assert y_range.low <= far_below and y_range.high >= bars.value.max()
 
 
 async def test_dual_axis_ranges_are_independent(frame):

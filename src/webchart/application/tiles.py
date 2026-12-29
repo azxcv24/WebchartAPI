@@ -378,7 +378,8 @@ _TILE_FIELDS = {"layers", "background_color"}
 
 def render_hash(spec: ChartSpec, y_ranges: dict[AxisName, YRange], lattice: PixelLattice) -> str:
     """타일 그림을 결정하는 값들의 해시 (16자): 레이어, 축별 y범위, 격자(범위·타일 크기)."""
-    payload = spec.model_dump(mode="json", include=_TILE_FIELDS)
+    # 기본값인 필드는 뺀다: 레이어 명세에 필드가 늘어도 같은 그림은 같은 키다
+    payload = spec.model_dump(mode="json", include=_TILE_FIELDS, exclude_defaults=True)
     payload["x_column"] = spec.x_axis.column
     payload["y_ranges"] = {
         name: [repr(r.low), repr(r.high)] for name, r in sorted(y_ranges.items())

@@ -24,6 +24,8 @@ import pandas as pd
 from webchart.core.errors import InvalidChartSpecError
 from webchart.models.chart import (
     DENSITY_LAYER_KINDS,
+    MULTI_COLUMN_LAYER_KINDS,
+    OHLC_LAYER_KINDS,
     BarAggregate,
     ChartSpec,
     LayerKind,
@@ -48,6 +50,8 @@ _OHLC_NAMES = {
     "close": {"close", "c", "종가", "closing", "closeprice", "adjclose"},
 }
 _VOLUME_NAMES = {"volume", "vol", "v", "거래량", "qty", "quantity"}
+_LOW_NAMES = {"low", "min", "lower", "lo", "minimum", "최소", "최저", "하한", "저가"}
+_HIGH_NAMES = {"high", "max", "upper", "hi", "maximum", "최대", "최고", "상한", "고가"}
 # 시간 축 x범위 숫자의 단위 후보 (나노초로 바꾸는 배수)
 _EPOCH_UNITS = (("초", 1e9), ("밀리초", 1e6), ("마이크로초", 1e3))
 
@@ -177,6 +181,8 @@ def _match_layer_columns(layer: LayerSpec, matcher: ColumnMatcher, notes: list[s
     update: dict[str, Any] = {}
     if layer.column is not None:
         update["column"] = matcher.match(layer.column, notes)
+    if layer.columns is not None:
+        update["columns"] = [matcher.match(column, notes) for column in layer.columns]
     if layer.ohlc is not None:
         update["ohlc"] = OhlcColumns(
             open=matcher.match(layer.ohlc.open, notes),
@@ -194,15 +200,33 @@ def _auto_layers(
     if not numeric:
         raise InvalidChartSpecError("그릴 수치 컬럼이 없다 (y로 쓸 수 있는 컬럼이 없다)")
     kind = spec.auto_kind
+    if kind is None and "chart_type" in spec.model_fields_set:
+        kind = LayerKind(spec.chart_type.value)
     ohlc = _find_ohlc(numeric)
-    if ohlc is not None and kind in (None, LayerKind.CANDLESTICK, _kind("ohlc")):
+    if ohlc is not None and kind in (None, *OHLC_LAYER_KINDS):
         return _price_layers(kind or LayerKind.CANDLESTICK, ohlc, numeric, notes)
     kind = kind or LayerKind.LINE
+    if kind is LayerKind.RANGE:
+        return [_range_layer(numeric, notes)]
     limit = 1 if kind in DENSITY_LAYER_KINDS else MAX_AUTO_SERIES
     chosen = numeric[:limit]
     rest = f" (나머지 {len(numeric) - len(chosen)}개는 뺐다)" if len(numeric) > len(chosen) else ""
     notes.append(f"y를 정하지 않아 {', '.join(chosen)}을 {kind.value}로 그렸다{rest}")
+    if kind in MULTI_COLUMN_LAYER_KINDS:
+        return [LayerSpec(kind=kind, columns=chosen)]
     return [LayerSpec(kind=kind, column=column) for column in chosen]
+
+
+def _range_layer(numeric: list[str], notes: list[str]) -> LayerSpec:
+    """range: 아래·위로 보이는 이름(low/high, min/max, 하한/상한)을 고르고, 없으면 앞의 두 컬럼."""
+    low = next((c for c in numeric if normalized_token(c) in _LOW_NAMES), None)
+    high = next((c for c in numeric if normalized_token(c) in _HIGH_NAMES), None)
+    if low is None or high is None:
+        if len(numeric) < 2:
+            raise InvalidChartSpecError("range는 수치 컬럼이 두 개 필요하다 (아래, 위)")
+        low, high = numeric[:2]
+    notes.append(f"y를 정하지 않아 {low} ~ {high} 사이를 range로 칠했다")
+    return LayerSpec(kind=LayerKind.RANGE, columns=[low, high])
 
 
 def _price_layers(
@@ -227,12 +251,6 @@ def _price_layers(
         message += f" ({volume}는 오른쪽 축 막대, 합계)"
     notes.append(message)
     return layers
-
-
-def _kind(value: str) -> LayerKind | None:
-    """그 이름의 종류가 있으면 돌려준다 (종류 목록이 늘어도 여기를 고치지 않게)."""
-    member = LayerKind._value2member_map_.get(value)
-    return member if isinstance(member, LayerKind) else None
 
 
 def _numeric(matcher: ColumnMatcher, x_column: str) -> list[str]:

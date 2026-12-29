@@ -242,3 +242,21 @@ def test_embed_image_takes_dates_for_x_range(client, sensors):
     response = client.get(f"{url}?x0=2026-01-01T01:00&x1=2026-01-01T02:00&w=300")
     assert response.status_code == 200, response.text
     assert client.get(f"{url}?x0=yesterday-ish&x1=2026-01-01").status_code == 422
+
+
+def test_new_kinds_take_loose_columns(client, sensors, prices):
+    body = _resolve(client, {"dataset_id": sensors, "kind": "누적 막대"})
+    assert [(layer["kind"], layer["columns"]) for layer in body["spec"]["layers"]] == [
+        ("stacked_bar", ["Temperature (C)", "load_pct"])
+    ]
+    body = _resolve(client, {"dataset_id": sensors, "kind": "range", "y": "temp, LOAD_PCT"})
+    assert body["spec"]["layers"][0]["columns"] == ["Temperature (C)", "load_pct"]
+    # range를 y 없이 주면 저가·고가처럼 아래·위로 보이는 컬럼을 고른다
+    body = _resolve(client, {"dataset_id": prices, "kind": "범위"})
+    assert body["spec"]["layers"][0]["columns"] == ["저가", "고가"]
+    body = _resolve(client, {"dataset_id": prices, "kind": "ohlc"})
+    assert body["spec"]["layers"][0]["kind"] == "ohlc"
+    response = client.post(
+        "/api/v1/charts/render", json={"dataset_id": sensors, "kind": "계단", "y": "load"}
+    )
+    assert response.status_code == 200, response.text

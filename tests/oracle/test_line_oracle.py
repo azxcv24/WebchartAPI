@@ -24,6 +24,7 @@ from .harness import (
     STROKE_REACH_PX,
     TOLERANCE_PX,
     assert_no_distortion,
+    diff_static_against_reference,
     diff_tiles_against_reference,
     ingest,
     line_spec,
@@ -188,16 +189,6 @@ async def test_time_axis_pyramid_tiles_match_reference():
     assert_no_distortion(await diff_tiles_against_reference(frame, meta, spec, zoom=1))
 
 
-def _static_diff(client, frame: pd.DataFrame, spec) -> tuple:
-    response = client.post("/api/v1/charts/render", json=spec.model_dump(mode="json"))
-    assert response.status_code == 200, response.text
-    x_info = next(c for c in get_dataset_meta(spec.dataset_id).columns if c.name == X_COLUMN)
-    expected = ink_mask(decode_png(render_reference_chart(spec, frame, x_info)))
-    actual = ink_mask(decode_png(response.content))
-    assert expected.shape == actual.shape, "축 라벨 폭이 달라 그림 크기부터 다르다"
-    return compare_envelopes(expected, actual, TOLERANCE_PX, STROKE_REACH_PX), response.headers
-
-
 def test_static_render_secondary_series_peaks_survive(client):
     """정적 렌더(/charts/render)도 모든 시리즈의 피크를 보존한다 (D2, 원본 경로)."""
     frame = generate(MULTI)
@@ -206,7 +197,7 @@ def test_static_render_secondary_series_peaks_survive(client):
         update={"width": 800, "height": 400}
     )
 
-    diff, headers = _static_diff(client, frame, spec)
+    diff, headers = diff_static_against_reference(client, frame, spec)
     assert_no_distortion(diff)
     assert (headers["X-Webchart-Exact"], headers["X-Webchart-Source"]) == ("true", "raw")
 
@@ -224,7 +215,7 @@ def test_static_render_from_pyramid_is_marked_approximate(client, monkeypatch):
         update={"width": 800, "height": 400}
     )
 
-    diff, headers = _static_diff(client, frame, spec)
+    diff, headers = diff_static_against_reference(client, frame, spec)
     assert headers["X-Webchart-Exact"] == "false"
     assert headers["X-Webchart-Source"].startswith("pyramid:L")
     assert diff.max_deviation_px <= 3, diff.summary()
