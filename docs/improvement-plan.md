@@ -92,9 +92,13 @@ min_y, min_x,      max_y, max_x          # min/max가 실제로 일어난 x까�
 | 차트 | BucketStats에서의 투영 | 정확성 |
 |---|---|---|
 | line | M4: (first, min, max, last)를 x순으로 | 픽셀 정확 (M4 정리) |
+| step | M4 점 + 다른 열의 결측 행까지 가는 계단 끝 | 픽셀 정확 |
+| stem | 열마다 min·max 점 (기준선에서 그린다) | 픽셀 정확 |
 | area / band | min~max envelope | 정확 |
-| candlestick | Open=first, High=max, Low=min, Close=last | 정확 (원시 틱 → 캔들 직접 생성) |
+| range | 두 컬럼을 합친 min~max envelope | 정확 |
+| candlestick / ohlc | Open=first, High=max, Low=min, Close=last | 정확 (원시 틱 → 캔들 직접 생성) |
 | bar | sum / mean / count 중 명시한 집계 | 정확 (집계 방식을 API에 명시) |
+| stacked_bar / stacked_area | 컬럼마다 명시한 집계를 쌓는다 | 정확 |
 | scatter / heatmap | 별도: 2D 카운트 격자 (§2.6) | 픽셀당 카운트 정확 |
 
 로그 스케일은 단조 변환이라 min/max가 보존되므로 그대로 성립한다.
@@ -395,9 +399,9 @@ LTTB는 "빠른 미리보기용 근사" 옵션으로만 남기고 기본값에�
 
 | 레이어 | 정의 | 허용 오차 |
 |---|---|---|
-| line | 원본 전체 래스터 = 집계 래스터 (픽셀 열별 잉크 외곽선 비교) | 세로 1px, 가로 1열 × dpr (아래 주) |
-| band / candlestick | 픽셀 열별 min·max(·first·last)가 원본과 일치 | 0 |
-| bar | 각 막대 값 = 명시한 집계(sum/mean/count)의 정확값 | 부동소수 오차 |
+| line / step / stem | 원본 전체 래스터 = 집계 래스터 (픽셀 열별 잉크 외곽선 비교) | 세로 1px, 가로 1열 × dpr (아래 주) |
+| band / range / candlestick / ohlc | 픽셀 열별 min·max(·first·last)가 원본과 일치 | 0 |
+| bar / stacked_bar / stacked_area | 각 막대 값 = 명시한 집계(sum/mean/count)의 정확값 | 부동소수 오차 |
 | density | 픽셀별 카운트가 원본 비닝과 일치 | 0 |
 | hover / 통계 | 반환 값이 원본 행에 실제로 존재하는 값 | 0 |
 | 결측 | 결측 구간을 선이 가로지르지 않음 (`gaps=break`) | 0 |
@@ -516,7 +520,7 @@ LTTB는 "빠른 미리보기용 근사" 옵션으로만 남기고 기본값에�
 ### Phase 2 — 완료 (2026-11-02)
 
 **ChartSpec v2** (`models/chart.py`)
-- `layers`: 종류는 line, area, band, bar, candlestick, scatter, heatmap
+- `layers`: 종류는 line, area, band, bar, candlestick, scatter, heatmap (2026-12-29에 step, stem, range, stacked_bar, stacked_area, ohlc 추가)
 - `axes`: y, y2. 축마다 label, range, range_policy, log_scale
 - `x_axis.timezone`
 - v1 필드(`chart_type`, `y_columns`, `series`, `y_axis`)는 검증기가 레이어로 바꾼다. 이후 코드는 레이어만 본다.
@@ -1072,6 +1076,28 @@ MinIO의 서명 확인, 원래 이름의 인증서, SMB 인증 대상 이름을 
 위의 스트리밍으로 기다림을 없앴다. 개발 장비는 다른 서비스와 함께 써서 같은 측정이 날마다 3배 가까이 흔들렸다
 (1억 행 6초 / 17초). 같은 시점에 나란히 잰 비교에서는 이번 변경들(타일 읽기를 그리기 프로세스로, 파일 형식)의
 차이가 없었다.
+
+### 레이어 종류 추가 (2026-12-29)
+
+`step`, `stem`, `ohlc`, `range`, `stacked_bar`, `stacked_area`와 `baseline`, `style.negative_color`를 더했다.
+레지스트리 방식 그대로 투영(`domain/projection.py`) + 페인터 + 등록 줄 + 검증만 늘렸다. 모두 정확한 경로다.
+
+- **step**: M4 점을 matplotlib `steps-{pre,post,mid}`로 그린다. M4 점만으로는 부족한 곳이 하나 있다. 원본에서
+  마지막 유효 점 뒤의 결측 행(NaN)이 다른 픽셀 열에 있으면 matplotlib은 그 행의 x까지 계단 끝을 그린다. 그 x를
+  버킷의 `gap_first_x`/`gap_last_x`로 찾아 점으로 넣고, 앞뒤를 NaN으로 막는다 (`steps-mid`는 첫·끝 점의 x까지
+  그리므로 막지 않으면 넘친다). 다음 유효 점보다 앞에 있을 때만 넣는다.
+- **stem**: 줄기는 기준선에서 값까지의 세로선이라 열마다 min·max 점 두 개면 잉크가 같다.
+- **range**: 열마다 두 컬럼이 모두 값을 가질 때 min(아래 min, 위 min) ~ max(아래 max, 위 max). 컬럼 순서와 무관하다.
+- **stacked**: 결측은 0으로 본다. stacked_bar는 양수는 위로, 음수는 아래로 쌓고(누적합을 부호별로), stacked_area는
+  차례로 더한다. 집계 레이어라 GLOBAL 정책이어도 y범위는 VIEWPORT로 계산한다 (bar와 같다).
+- y범위: 기준선이 있는 레이어는 기준선을 포함한다. step은 pre면 뒤 이웃, post면 앞 이웃 값이 타일 안에 그려지므로
+  이웃 값도 넣는다.
+- **오라클이 찾은 것**: matplotlib은 꼭짓점 1,024개 이하의 직각 경로를 픽셀에 맞춘다(snap). 꼭짓점이 적은 M4 계단은
+  맞춰지고 원본 계단(꼭짓점 수만 개)은 안 맞춰져 열이 어긋났다. 선은 모두 `snap=False`로 그린다.
+  같은 이유로 정적 렌더의 폭이 홀수라 막대 묶음이 1px(막대 0.8px)이 되면 막대가 폭 0으로 사라졌다 (기존 bar에도
+  있던 문제). 막대·쌓은 막대·캔들 몸통도 `snap=False`다.
+- 오라클: `tests/oracle/test_step_stem_oracle.py`(step 세 방식 × 원본·피라미드, 결측 계단 끝, dpr 2, 정적; stem
+  기준선·음수 색), `test_layer_oracle.py`(range, stacked 집계 값, ohlc, 새 종류의 타일 이음새).
 
 ### 남은 일
 
