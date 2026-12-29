@@ -110,6 +110,13 @@ class EmbedTokenNotFoundError(WebchartError):
         super().__init__(f"Embed token not found: {token_id}", "EMBED_TOKEN_NOT_FOUND")
 
 
+class InvalidChartSpecError(WebchartError):
+    """차트 명세를 데이터셋에 맞출 수 없다 (없는 컬럼, x축으로 쓸 수 없는 컬럼 등)."""
+
+    def __init__(self, message: str):
+        super().__init__(message, "INVALID_CHART_SPEC")
+
+
 class ForbiddenError(WebchartError):
     """인증은 됐지만 이 일을 할 권한(역할)이 없다."""
 
@@ -132,6 +139,7 @@ def webchart_error_to_http(err: WebchartError) -> HTTPException:
         "FILE_TOO_LARGE": status.HTTP_413_CONTENT_TOO_LARGE,
         "QUERY_TOO_LARGE": status.HTTP_413_CONTENT_TOO_LARGE,
         "DATASET_PROCESSING_ERROR": status.HTTP_422_UNPROCESSABLE_CONTENT,
+        "INVALID_CHART_SPEC": status.HTTP_422_UNPROCESSABLE_CONTENT,
         "CONNECTOR_ERROR": status.HTTP_502_BAD_GATEWAY,
         "PYRAMID_BUILDING": status.HTTP_503_SERVICE_UNAVAILABLE,
     }

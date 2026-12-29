@@ -1,7 +1,7 @@
 from datetime import UTC, datetime
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from webchart.models.chart import ChartSpec
 
@@ -30,6 +30,22 @@ class SessionCreate(BaseModel):
     chart_config: ChartSpec
     viewport: ViewportWindow
 
+    @model_validator(mode="before")
+    @classmethod
+    def _fill_dataset_id(cls, data: Any) -> Any:
+        """dataset_id를 한쪽에만 적었으면 다른 쪽에 채운다 (명세에 또 적지 않아도 된다)."""
+        if not isinstance(data, dict):
+            return data
+        data = dict(data)
+        config = data.get("chart_config")
+        if isinstance(config, dict):
+            config = dict(config)
+            if "dataset_id" not in config and "dataset" not in config and "dataset_id" in data:
+                config["dataset_id"] = data["dataset_id"]
+            data["chart_config"] = config
+            data.setdefault("dataset_id", config.get("dataset_id") or config.get("dataset"))
+        return data
+
 
 class SessionState(BaseModel):
     session_id: str
@@ -49,3 +65,4 @@ class SessionResponse(BaseModel):
     websocket_url: str
     viewport: ViewportWindow
     created_at: datetime
+    notes: list[str] = Field(default_factory=list)  # 명세를 데이터셋에 맞추며 고친 내용

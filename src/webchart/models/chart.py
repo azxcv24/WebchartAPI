@@ -12,11 +12,12 @@ v1 필드(`chart_type`, `y_columns`, `series`, `y_axis`)도 그대로 받는다.
 """
 
 from enum import Enum
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from webchart.domain.y_range import YRangePolicy
+from webchart.models import chart_input
 
 
 class ChartType(str, Enum):
@@ -46,6 +47,7 @@ BUCKET_LAYER_KINDS = frozenset(
     {LayerKind.LINE, LayerKind.AREA, LayerKind.BAND, LayerKind.BAR, LayerKind.CANDLESTICK}
 )
 DENSITY_LAYER_KINDS = frozenset({LayerKind.SCATTER, LayerKind.HEATMAP})
+_LAYER_KIND_VALUES = frozenset(kind.value for kind in LayerKind)
 
 
 class BarAggregate(str, Enum):
@@ -129,6 +131,27 @@ class LayerSpec(BaseModel):
     normalization: DensityNormalization = DensityNormalization.EQ_HIST
     style: LayerStyle = Field(default_factory=LayerStyle)
 
+    @model_validator(mode="before")
+    @classmethod
+    def _lenient(cls, data: Any) -> Any:
+        """줄임 표기: 문자열 하나, `y`/`type` 별칭, style 필드를 바로 적은 것 (chart_input)."""
+        return chart_input.lenient_layer(data)
+
+    @field_validator("kind", mode="before")
+    @classmethod
+    def _kind_alias(cls, value: Any) -> Any:
+        return chart_input.resolve_kind(value, _LAYER_KIND_VALUES)
+
+    @field_validator("agg", mode="before")
+    @classmethod
+    def _agg_alias(cls, value: Any) -> Any:
+        return chart_input.resolve_agg(value)
+
+    @field_validator("axis", mode="before")
+    @classmethod
+    def _axis_alias(cls, value: Any) -> Any:
+        return chart_input.resolve_axis(value)
+
     @model_validator(mode="after")
     def _check_columns(self) -> "LayerSpec":
         if self.kind == LayerKind.CANDLESTICK:
@@ -191,6 +214,7 @@ _V1_KIND = {
     ChartType.HEATMAP: LayerKind.HEATMAP,
     ChartType.CANDLESTICK: LayerKind.CANDLESTICK,
 }
+_V1_KIND_VALUES = frozenset(kind.value for kind in ChartType)
 
 
 class ChartSpec(BaseModel):
@@ -215,6 +239,25 @@ class ChartSpec(BaseModel):
     series: list[SeriesConfig] = Field(default_factory=list)
     # y범위 정책 (v1). v2에서는 axes.y.range_policy
     y_range_policy: YRangePolicy | None = None
+
+    # --- 느슨한 입력 (저장·해시에 넣지 않는다. application/spec_resolution.py가 채워 없앤다) ---
+    # 레이어 없이 종류만 준 경우의 종류 (y를 자동으로 고를 때 쓴다)
+    auto_kind: LayerKind | None = Field(default=None, exclude=True)
+    # 날짜 문자열로 준 x범위 (x 컬럼의 시간대를 알아야 정규 좌표로 바꿀 수 있다)
+    x_range_text: Any = Field(default=None, exclude=True)
+    # 입력을 고친 내용 (사람이 읽는 메모)
+    input_notes: list[str] = Field(default_factory=list, exclude=True)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _lenient(cls, data: Any) -> Any:
+        """줄임 표기와 별칭을 고친다 (models/chart_input.py)."""
+        return chart_input.lenient_chart(
+            data,
+            kinds=_LAYER_KIND_VALUES,
+            v1_kinds=_V1_KIND_VALUES,
+            fields=frozenset(cls.model_fields),
+        )
 
     @model_validator(mode="after")
     def _adapt_v1(self) -> "ChartSpec":
@@ -245,7 +288,7 @@ class ChartSpec(BaseModel):
 
 
 def _layers_from_v1(spec: ChartSpec) -> list[LayerSpec]:
-    kind = _V1_KIND[spec.chart_type]
+    kind = spec.auto_kind or _V1_KIND[spec.chart_type]
     if spec.series:
         sources = [
             (
@@ -278,3 +321,4 @@ class RenderResult(BaseModel):
     is_exact: bool = True  # 원본 전체를 그린 그림과 같음을 보증하는지 (P3)
     source: str = ""  # "raw" 또는 "pyramid:L{레벨}"
     point_count: int = 0
+    notes: list[str] = Field(default_factory=list)  # 입력을 고친 내용 (컬럼 이름, 자동 x·y 등)

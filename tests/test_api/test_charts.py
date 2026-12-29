@@ -54,18 +54,15 @@ def test_render_info_returns_metadata(client):
     assert body["size_bytes"] > 0
 
 
-def test_render_rejects_oversize_width(client):
-    """ChartSpec.width is bounded — width=99999 should 422."""
-    resp = client.post(
-        "/api/v1/charts/render",
-        json={
-            "dataset_id": "any",
-            "x_axis": {"column": "x"},
-            "y_axis": {"column": "y"},
-            "width": 99999,
-        },
+def test_oversize_width_is_clamped_with_a_note():
+    """ChartSpec.width는 64~8192px다. 범위 밖은 거절하지 않고 잘라 맞추고 메모를 남긴다."""
+    from webchart.models.chart import ChartSpec
+
+    spec = ChartSpec.model_validate(
+        {"dataset_id": "any", "x_axis": {"column": "x"}, "y_axis": {"column": "y"}, "width": 99999}
     )
-    assert resp.status_code == 422
+    assert spec.width == 8192
+    assert any("8192" in note for note in spec.input_notes)
 
 
 def test_render_time_axis_with_range_and_downsampling(client):

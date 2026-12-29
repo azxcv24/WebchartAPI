@@ -24,6 +24,7 @@ from webchart.api.auth import (
     request_api_key,
     resolve_principal,
 )
+from webchart.api.specs import notes_header, resolve_visible_spec
 from webchart.application.chart_registry import load_chart, register_chart
 from webchart.application.embed_tokens import (
     find_grant,
@@ -87,13 +88,6 @@ def _provenance_headers(rendered: RenderedChart) -> dict[str, str]:
     }
 
 
-def _ensure_visible(spec: ChartSpec, principal: Principal) -> None:
-    try:
-        ensure_dataset_visible(spec.dataset_id, principal)
-    except WebchartError as error:
-        raise webchart_error_to_http(error) from error
-
-
 def _load_visible_chart(chart_id: str, principal: Principal) -> ChartSpec:
     try:
         spec = load_chart(chart_id)
@@ -105,14 +99,29 @@ def _load_visible_chart(chart_id: str, principal: Principal) -> ChartSpec:
 
 @router.post("/render")
 async def render_chart(spec: ChartSpec, principal: Principal = Depends(can_read)) -> Response:
-    """차트 이미지를 그린다. 응답 헤더에 exact/source가 붙는다."""
-    _ensure_visible(spec, principal)
-    rendered = await _render(spec)
+    """차트 이미지를 그린다. 응답 헤더에 exact/source가 붙는다.
+
+    명세를 고쳤으면(컬럼 이름, 자동 x·y 등) 그 메모가 `X-Webchart-Notes`에 붙는다.
+    """
+    resolved = resolve_visible_spec(spec, principal)
+    rendered = await _render(resolved.spec)
     return Response(
         content=rendered.image,
-        media_type=_MIME_TYPES[spec.format],
-        headers=_provenance_headers(rendered),
+        media_type=_MIME_TYPES[resolved.spec.format],
+        headers={**_provenance_headers(rendered), **notes_header(resolved.notes)},
     )
+
+
+class ResolvedChart(BaseModel):
+    spec: ChartSpec  # 데이터셋에 맞춘 명세 (그대로 다시 보내면 같은 차트다)
+    notes: list[str] = Field(default_factory=list)  # 입력을 고친 내용
+
+
+@router.post("/resolve", response_model=ResolvedChart)
+async def resolve_chart(spec: ChartSpec, principal: Principal = Depends(can_read)) -> ResolvedChart:
+    """그리지 않고 명세를 어떻게 이해했는지만 돌려준다 (줄임 표기·컬럼 이름 확인용)."""
+    resolved = resolve_visible_spec(spec, principal)
+    return ResolvedChart(spec=resolved.spec, notes=resolved.notes)
 
 
 @router.post("/render/info", response_model=RenderResult)
@@ -120,7 +129,8 @@ async def render_chart_info(
     spec: ChartSpec, principal: Principal = Depends(can_read)
 ) -> RenderResult:
     """차트를 그리고 이미지 대신 메타데이터만 반환한다."""
-    _ensure_visible(spec, principal)
+    resolved = resolve_visible_spec(spec, principal)
+    spec = resolved.spec
     rendered = await _render(spec)
     return RenderResult(
         render_id=str(uuid.uuid4()),
@@ -131,6 +141,7 @@ async def render_chart_info(
         is_exact=rendered.is_exact,
         source=rendered.source,
         point_count=rendered.point_count,
+        notes=resolved.notes,
     )
 
 
@@ -143,12 +154,14 @@ class RegisteredChart(BaseModel):
     tile_url_template: str  # {z}, {i}, {dpr}를 채워 쓰는 XYZ 타일 경로
     embed_tokens_url: str  # API 키 없이 <img>·<iframe>으로 넣으려면 여기서 임베드 토큰을 발급한다
     token: str | None = None  # 이전 방식 토큰 (embed_legacy_tokens를 켠 경우에만)
+    notes: list[str] = Field(default_factory=list)  # 입력을 고친 내용 (등록된 것은 고친 명세)
 
 
 @router.post("", response_model=RegisteredChart, status_code=201)
 async def register(spec: ChartSpec, principal: Principal = Depends(can_read)) -> RegisteredChart:
-    """차트 spec을 등록한다. 같은 spec은 같은 chart_id다."""
-    _ensure_visible(spec, principal)
+    """차트 spec을 등록한다. 데이터셋에 맞춘 명세를 저장하며, 같은 명세는 같은 chart_id다."""
+    resolved = resolve_visible_spec(spec, principal)
+    spec = resolved.spec
     chart_id = register_chart(spec)
     token = legacy_token(chart_id)
     query = f"?token={token}" if token else ""
@@ -159,6 +172,7 @@ async def register(spec: ChartSpec, principal: Principal = Depends(can_read)) ->
         tile_url_template=f"{base}/tiles/{{z}}/{{i}}@{{dpr}}x.png{query}",
         embed_tokens_url=f"{base}/embed-tokens",
         token=token,
+        notes=resolved.notes,
     )
 
 
