@@ -97,7 +97,18 @@ curl -X POST http://localhost:8000/api/v1/charts/render -H 'Content-Type: applic
 
 **4. 인터랙티브 뷰어**: 브라우저에서 `http://localhost:8000/viewer/`를 연다. 드래그로 이동, 휠로 줌, Shift+드래그로 구간 통계를 본다. 뷰어는 [`src/webchart/web/webchart.js`](src/webchart/web/webchart.js) 하나라 다른 페이지에 그대로 넣을 수 있다.
 
-**5. 다른 페이지에 넣기**: 차트를 등록하면 `<img src>`로 쓸 수 있는 URL과 XYZ 타일 URL이 나온다. 같은 차트는 항상 같은 URL이라 CDN·브라우저 캐시가 그대로 먹힌다.
+**5. 다른 페이지에 넣기**: 차트를 등록하고 임베드 토큰을 받으면, 응답의 태그를 페이지에 그대로 붙여 넣는다. API 키는 페이지에 나가지 않는다.
+
+```bash
+curl -X POST http://localhost:8000/api/v1/charts -H 'Content-Type: application/json' -d '{…차트 명세…}'
+# {"chart_id": "9b1e…", …}
+curl -X POST http://localhost:8000/api/v1/charts/9b1e…/embed-tokens -H 'Content-Type: application/json' \
+     -d '{"label": "회사 홈페이지", "expires_in_days": 90, "allowed_origins": ["https://example.com"]}'
+# {"iframe_html": "<iframe src=\"…/embed/9b1e…?token=wce_…\" …></iframe>",
+#  "img_html": "<img src=\"…/image.png?token=wce_…\">", "token_id": "emb_…", …}
+```
+
+`<iframe>`은 줌·이동·호버가 되는 차트이고, `<img>`는 이미지 한 장이다. XYZ 타일 URL(`tile_url_template`)도 같이 나온다. 같은 차트는 항상 같은 URL이라 CDN·브라우저 캐시가 그대로 먹힌다.
 
 ### 차트 명세 예시
 
@@ -205,6 +216,30 @@ flowchart LR
 
 ---
 
+## 여러 사용자에게 서비스하기
+
+키를 발급해 여러 고객(테넌트)이 한 서버를 나눠 쓰게 할 수 있다.
+
+```bash
+# 운영자 키(WEBCHART_API_KEYS)로 고객 키를 발급한다. key는 이 응답에서만 보인다
+curl -X POST http://localhost:8000/api/v1/admin/keys -H 'X-API-Key: <운영자 키>' \
+     -H 'Content-Type: application/json' \
+     -d '{"name": "acme 대시보드", "tenant": "acme", "role": "write", "expires_in_days": 365}'
+# {"key": "wck_…", "key_id": "key_…", "tenant": "acme", "role": "write", …}
+
+# 서버 없이 터미널에서도 된다 (Docker: docker compose exec api python -m webchart.cli …)
+python -m webchart.cli keys create --name "acme 대시보드" --tenant acme --role write --days 365
+python -m webchart.cli keys list
+python -m webchart.cli keys revoke key_…
+```
+
+- **역할**: `read`(조회·렌더·세션) < `write`(+ 업로드·연결·행 추가·삭제·임베드 토큰) < `admin`(+ 키 관리, 모든 테넌트).
+- **테넌트 분리**: 데이터셋은 만든 키의 테넌트가 소유한다. 다른 테넌트에게는 데이터셋·차트·세션이 없는 것처럼 404다. 운영자 키와 admin 키는 모두 본다. 운영자는 `?tenant=acme`로 고객 대신 데이터셋을 만들 수 있다.
+- **폐기·만료**: 폐기하면 모든 워커에서 다음 요청부터 막히고, 그 키로 연 WebSocket도 끊긴다. 키는 키마다 분당 요청 상한(`rate_limit_per_minute`)을 둘 수 있다.
+- **저장**: 키 원본은 저장하지 않는다. `DATA_DIR/auth/`에 SHA-256 해시만 둔다. 키를 한 번이라도 발급하면 운영자 키가 없어도 인증이 켜진다.
+- **임베드 토큰**: 차트 하나만 보는 토큰이다. 만료(기본 30일), 허용 출처, 이미지 전용(`"interactive": false`)을 정할 수 있고 `DELETE /api/v1/embed-tokens/{token_id}`로 하나씩 폐기한다. 허용 출처를 정하면 iframe 페이지가 `frame-ancestors`로 다른 사이트 안에서는 열리지 않는다.
+- `GET /api/v1/auth/me`: 지금 키의 테넌트·역할·만료.
+
 ## API
 
 <details>
@@ -213,7 +248,7 @@ flowchart LR
 | Method | Endpoint | 설명 |
 |---|---|---|
 | POST | `/api/v1/datasets/upload` | 파일 업로드. 정렬된 Parquet으로 변환 (백그라운드) |
-| POST | `/api/v1/datasets/connect` | 원격 소스: S3, HTTP, FTP, SFTP, SMB, ClickHouse, 로컬 파일 |
+| POST | `/api/v1/datasets/connect` | 원격 소스: S3, HTTP, FTP, SFTP, SMB, ClickHouse, 로컬 파일(운영자만) |
 | GET | `/api/v1/datasets`, `/{id}`, `/{id}/schema`, `/{id}/preview` | 조회 |
 | POST | `/api/v1/datasets/{id}/pyramid` | 피라미드 빌드 (500만 행 이상은 인제스트 뒤 정렬 컬럼에 자동) |
 | POST | `/api/v1/datasets/{id}/rows` | 실시간 추가 `{"columns": {"ts": [...], "temp": [...]}}` |
@@ -227,11 +262,26 @@ flowchart LR
 | Method | Endpoint | 설명 |
 |---|---|---|
 | POST | `/api/v1/charts/render` | 이미지 한 장. 헤더 `X-Webchart-Exact`, `X-Webchart-Source`, `X-Data-Points` |
-| POST | `/api/v1/charts` | 차트 등록 → `chart_id`(명세의 내용 해시)와 임베드 URL |
-| GET | `/api/v1/charts/{id}/image.png?x0&x1&w&h` | `<img src>`용. ETag/304 |
-| GET | `/api/v1/charts/{id}/tiles/{z}/{i}@{dpr}x.png` | XYZ 타일 (CDN 캐시 가능) |
+| POST | `/api/v1/charts` | 차트 등록 → `chart_id`(명세의 내용 해시) |
+| POST | `/api/v1/charts/{id}/embed-tokens` | 임베드 토큰 발급 → `<iframe>`·`<img>` 태그와 URL (write) |
+| GET / DELETE | `/api/v1/embed-tokens`, `/{token_id}` | 임베드 토큰 목록 / 폐기 |
+| GET | `/embed/{id}?token=` | iframe용 인터랙티브 차트 페이지 |
+| GET | `/api/v1/charts/{id}/image.png?x0&x1&w&h&token=` | `<img src>`용. ETag/304 |
+| GET | `/api/v1/charts/{id}/tiles/{z}/{i}@{dpr}x.png?token=` | XYZ 타일 (CDN 캐시 가능) |
 
-인증을 켜면 임베드·타일 URL에는 API 키 대신 그 차트에만 유효한 HMAC 토큰이 붙는다.
+이미지·타일·iframe은 API 키 헤더 또는 임베드 토큰(`?token=`)으로 연다. 토큰 URL 응답은 공유 캐시에 둘 수 있고(`public`), 키 헤더로 받은 응답은 `private`이다.
+
+</details>
+
+<details>
+<summary><b>키 관리 (admin)</b></summary>
+
+| Method | Endpoint | 설명 |
+|---|---|---|
+| POST | `/api/v1/admin/keys` | 키 발급 `{name, tenant?, role, expires_in_days?, rate_limit_per_minute?}` |
+| GET | `/api/v1/admin/keys?tenant=`, `/{key_id}` | 목록·조회 (해시·원본은 나오지 않는다) |
+| DELETE | `/api/v1/admin/keys/{key_id}` | 폐기 |
+| GET | `/api/v1/auth/me` | 지금 키의 테넌트·역할 (모든 키) |
 
 </details>
 
@@ -277,10 +327,11 @@ flowchart LR
 |---|---|---|
 | `REDIS_URL` | `redis://localhost:6379/0` | 캐시·세션 |
 | `DATA_DIR` | `/data/webchart` | 데이터 저장 경로 |
-| `API_KEYS` | 비움 | API 키 목록 (JSON 배열). **비우면 인증이 꺼진다 (개발용)** |
-| `EMBED_SECRET` | 비움 | 임베드 토큰 HMAC 비밀값. 비우면 `API_KEYS`에서 만든다 |
+| `API_KEYS` | 비움 | 운영자 키 목록 (JSON 배열, 모든 테넌트·키 관리). **이것도 비고 발급한 키도 없으면 인증이 꺼진다 (개발용)** |
+| `EMBED_LEGACY_TOKENS` | `false` | v0.3까지의 임베드 토큰(차트 ID의 HMAC, 만료·폐기 없음)을 계속 받을지 |
+| `EMBED_SECRET` | 비움 | 이전 방식 임베드 토큰의 HMAC 비밀값. 비우면 `API_KEYS`에서 만든다 |
 | `CORS_ALLOW_ORIGINS` | `["http://localhost:3000"]` | 허용할 브라우저 출처 |
-| `RATE_LIMIT_PER_MINUTE` | 120 | API 키(없으면 IP)별 분당 요청 수 |
+| `RATE_LIMIT_PER_MINUTE` | 120 | API 키(없으면 IP)별 분당 요청 수. 발급 키는 키마다 바꿀 수 있다 |
 | `TILE_SIZE` | 512 | 타일 px (2의 거듭제곱) |
 | `PAINT_PROCESSES` | `min(8, CPU/2)` | 타일을 읽고·집계하고·그리는 프로세스 수 (0이면 서버 프로세스의 스레드) |
 | `RENDER_POOL_SIZE` | 8 | 동시에 그리는 타일 수 (`PAINT_PROCESSES`보다 작으면 그 값을 쓴다) |
@@ -309,15 +360,17 @@ flowchart LR
 
 공개된 곳에 띄우기 전에 확인할 것.
 
-- **인증을 켠다.** `WEBCHART_API_KEYS`가 비어 있으면 누구나 업로드·조회·삭제할 수 있고, 세션 ID만 알면 남의 세션도 열 수 있다.
+- **인증을 켠다.** 운영자 키(`WEBCHART_API_KEYS`)도 발급한 키도 없으면 누구나 업로드·조회·삭제할 수 있고, 세션 ID만 알면 남의 세션도 열 수 있다.
+- **고객에게는 운영자 키 대신 발급 키를 준다.** 발급 키는 자기 테넌트의 데이터만 보고, 역할·만료·폐기가 있다 ([여러 사용자에게 서비스하기](#여러-사용자에게-서비스하기)).
+- **페이지에 넣는 차트는 임베드 토큰으로 연다.** API 키를 브라우저 코드에 넣지 않는다. 토큰 URL을 아는 사람은 그 차트 하나를 볼 수 있으므로 만료를 두고, 필요 없어지면 폐기한다. 허용 출처는 iframe을 다른 사이트에 넣는 것을 브라우저가 막는 장치이고, URL을 직접 여는 것까지 막지는 못한다.
 - **원격 커넥터는 서버가 대신 외부에 접속하는 기능이다.**
   - 사설·루프백·링크로컬 주소는 기본으로 막는다(`BLOCK_PRIVATE_EGRESS`). 내부 MinIO처럼 의도한 경우에만 끈다.
   - 모든 원격 커넥터(HTTP·FTP·SFTP·S3 사용자 엔드포인트·SMB·ClickHouse)는 검사를 통과한 IP로만 접속한다(DNS 리바인딩 방지). 원래 이름은 Host 헤더, TLS 인증서 검사, SSH 호스트 키, S3 서명, SMB 인증 대상(SPN)에 그대로 쓴다. 사설 CA를 쓰는 https S3 엔드포인트는 `AWS_CA_BUNDLE`로 CA를 지정한다.
   - 받은 양이 `MAX_UPLOAD_SIZE`를 넘는 순간 끊는다. 원격이 알려 주는 크기를 믿지 않는다.
   - 다른 호스트로 리다이렉트되면 인증 헤더를 보내지 않는다. FTP 데이터 연결은 PASV 응답의 주소가 아니라 접속한 서버로 연다. SMB는 가드가 켜져 있으면 다른 서버로 가는 DFS 참조에서 파일을 받지 않는다.
-- **`file://` 인제스트**는 `LOCAL_INGEST_ROOT` 안만 읽는다 (기본 꺼짐).
+- **`file://` 인제스트**는 `LOCAL_INGEST_ROOT` 안만 읽고 (기본 꺼짐), 모든 테넌트가 같이 쓰는 서버 자원이라 운영자·admin 키만 쓸 수 있다.
 - **브라우저 WebSocket**은 헤더를 붙일 수 없어 API 키를 `?api_key=` 쿼리로도 받는다. 프록시·접근 로그에 남을 수 있으니 공개 환경에서는 로그에서 쿼리를 지우거나 수명이 짧은 키를 쓴다.
-- **임베드·타일 URL**의 HMAC 토큰은 키를 바꾸면 무효가 된다. 운영에서는 `EMBED_SECRET`을 따로 지정한다.
+- **v0.3까지의 임베드 URL**(차트 ID의 HMAC 토큰)은 만료·폐기가 없어 기본으로 받지 않는다. 이미 페이지에 넣은 URL을 살려야 하면 `EMBED_LEGACY_TOKENS=true`로 켜고 새 임베드 토큰으로 옮긴다.
 
 보안 문제를 발견하면 공개 이슈 대신 저장소 관리자에게 먼저 알려 주면 좋겠다.
 
