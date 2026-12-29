@@ -83,3 +83,52 @@ def test_connect_s3_failure_marks_error(client, monkeypatch, tmp_data_dir):
             return
         time.sleep(0.05)
     raise AssertionError("dataset never reached ERROR")
+
+
+def test_connect_passes_ingest_options_to_the_connector(client, tmp_path, monkeypatch):
+    """원격 연결 요청의 options에 든 인제스트 옵션이 커넥터의 변환까지 간다 (file://)."""
+    from webchart.config import settings
+
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    (shared / "export.csv").write_text("x;y\n1;2,5\n2;3,5\n")
+    monkeypatch.setattr(settings, "local_ingest_root", shared)
+
+    resp = client.post(
+        "/api/v1/datasets/connect",
+        json={
+            "protocol": "file",
+            "uri": (shared / "export.csv").as_uri(),
+            "options": {
+                "delimiter": ";",
+                "decimal": ",",
+                "time_column": "x",
+                "time_format": "epoch_s",
+            },
+        },
+    )
+    assert resp.status_code == 202, resp.text
+    dataset_id = resp.json()["dataset_id"]
+
+    deadline = time.time() + 5
+    final = None
+    while time.time() < deadline:
+        body = client.get(f"/api/v1/datasets/{dataset_id}").json()
+        if body["status"] in ("ready", "error"):
+            final = body
+            break
+        time.sleep(0.05)
+    assert final is not None and final["status"] == "ready", final
+    kinds = {c["name"]: c["kind"] for c in final["columns"]}
+    assert kinds == {"x": "time", "y": "numeric"}
+    preview = client.get(f"/api/v1/datasets/{dataset_id}/preview").json()
+    assert [row[1] for row in preview["data"]] == [2.5, 3.5]
+
+
+def test_connect_rejects_invalid_ingest_options(client):
+    resp = client.post(
+        "/api/v1/datasets/connect",
+        json={"protocol": "s3", "uri": "s3://bucket/data.csv", "options": {"header": "perhaps"}},
+    )
+    assert resp.status_code == 422
+    assert resp.json()["detail"]["code"] == "DATASET_PROCESSING_ERROR"

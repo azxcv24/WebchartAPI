@@ -95,3 +95,48 @@ def test_list_datasets_pagination(client, tmp_data_dir):
     assert resp.status_code == 200
     body = resp.json()
     assert len(body) == 2
+
+
+def test_upload_reports_guesses_in_ingest_notes(client):
+    """CP949·세미콜론·소수점 쉼표·한국어 날짜 파일: 추측이 ingest_notes로 돌아온다."""
+    text = "보고서\n\n일자;매출\n2024년 1월 2일;1,5\n2024년 1월 3일;2,25\n"
+    resp = client.post(
+        "/api/v1/datasets/upload",
+        files={"file": ("sales.csv", io.BytesIO(text.encode("cp949")), "text/csv")},
+    )
+    assert resp.status_code == 202, resp.text
+
+    final = _wait_for_status(client, resp.json()["dataset_id"], "ready")
+    kinds = {c["name"]: c["kind"] for c in final["columns"]}
+    assert kinds == {"일자": "time", "매출": "numeric"}
+    notes = final["ingest_notes"]
+    assert "인코딩 CP949(EUC-KR)로 읽었다" in notes
+    assert "구분자를 ';'로 읽었다" in notes
+    assert any("앞의 2줄" in note for note in notes)
+    assert any(note.startswith("`일자` 컬럼을 시간으로 바꿨다") for note in notes)
+
+
+def test_upload_options_as_form_fields_and_json(client):
+    body = b"a|b\n1|2\n3|4\n"
+    resp = client.post(
+        "/api/v1/datasets/upload",
+        files={"file": ("raw.txt", io.BytesIO(body), "text/plain")},
+        data={"delimiter": "pipe", "options": '{"header": false}'},
+    )
+    assert resp.status_code == 202, resp.text
+
+    final = _wait_for_status(client, resp.json()["dataset_id"], "ready")
+    assert [c["name"] for c in final["columns"]] == ["col_1", "col_2"]
+    assert final["row_count"] == 3
+    assert final["ingest_notes"] == []
+
+
+def test_upload_rejects_invalid_options(client, tmp_data_dir):
+    resp = client.post(
+        "/api/v1/datasets/upload",
+        files={"file": ("raw.csv", io.BytesIO(b"a,b\n1,2\n"), "text/csv")},
+        data={"skip_rows": "many"},
+    )
+    assert resp.status_code == 422
+    assert resp.json()["detail"]["code"] == "DATASET_PROCESSING_ERROR"
+    assert list((tmp_data_dir / "uploads").iterdir()) == []  # 임시 파일을 남기지 않는다

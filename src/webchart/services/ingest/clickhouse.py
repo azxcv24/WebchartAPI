@@ -17,6 +17,7 @@ from webchart.core.concurrency import run_in_thread
 from webchart.core.errors import ConnectorError
 from webchart.models.dataset import DatasetMeta, RemoteSourceSpec
 from webchart.services.ingest.common import guard_egress_host, require_lib
+from webchart.services.ingest.ingest_options import IngestOptions
 from webchart.services.ingest.upload import write_table_to_parquet
 
 # table 또는 db.table. 따옴표·공백·세미콜론 없는 단순 식별자만 허용한다.
@@ -96,4 +97,11 @@ class ClickHouseIngestBackend:
         except Exception as e:
             raise ConnectorError(f"ClickHouse query failed: {e}") from e
 
-        return await run_in_thread(write_table_to_parquet, table, dataset_id, name, "clickhouse")
+        return await run_in_thread(
+            write_table_to_parquet,
+            table,
+            dataset_id,
+            name,
+            "clickhouse",
+            options=IngestOptions.from_mapping(spec.options),
+        )
