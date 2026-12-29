@@ -130,8 +130,14 @@ async def connect_remote(
     """원격 데이터 소스(S3, HTTP, FTP, SFTP, SMB, ClickHouse 등)를 Parquet로 가져온다.
 
     접속 정보(credentials)는 이번 가져오기에만 쓰고 저장하지 않는다.
+    서버의 로컬 파일(file://)은 모든 테넌트가 같이 쓰는 서버 자원이라 운영자·admin 키만 읽는다.
     """
     from webchart.services.ingest.registry import get_backend
+
+    if spec.uri.lower().startswith("file:") and not principal.sees_all:
+        raise webchart_error_to_http(
+            ForbiddenError("서버 로컬 파일(file://)은 운영자·admin 키만 가져올 수 있다")
+        )
 
     try:
         backend = get_backend(spec.uri)

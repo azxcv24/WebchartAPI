@@ -153,6 +153,18 @@ def test_operator_creates_dataset_for_a_tenant(client, operator):
     assert response.status_code == 403
 
 
+def test_local_files_are_operator_only(client, operator, tmp_path, monkeypatch):
+    root = tmp_path / "shared"
+    root.mkdir()
+    pd.DataFrame({"x": [1.0, 2.0], "y": [3.0, 4.0]}).to_csv(root / "a.csv", index=False)
+    monkeypatch.setattr(settings, "local_ingest_root", root)
+    source = {"protocol": "file", "uri": f"file://{root / 'a.csv'}"}
+    acme = header(issue(client, operator, tenant="acme"))
+    assert client.post("/api/v1/datasets/connect", json=source, headers=acme).status_code == 403
+    response = client.post("/api/v1/datasets/connect?tenant=acme", json=source, headers=operator)
+    assert response.status_code == 202
+
+
 def test_datasets_without_owner_are_operator_only(client, operator, tmp_data_dir):
     from webchart.services.ingest.upload import convert_to_parquet
 
