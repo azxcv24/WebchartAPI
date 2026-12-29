@@ -37,6 +37,8 @@ class SessionState(BaseModel):
     chart_config: ChartSpec
     viewport: ViewportWindow
     owner_key_hash: str | None = None  # 세션을 만든 API 키의 sha256. 인증이 꺼져 있으면 None
+    # 임베드 토큰으로 만든 세션이면 그 토큰 ID. 그 토큰으로만 열 수 있다 (보기 전용)
+    owner_embed_token: str | None = None
     created_at: datetime = Field(default_factory=_utcnow)
     last_active: datetime = Field(default_factory=_utcnow)
 

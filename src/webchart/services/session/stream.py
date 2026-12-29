@@ -17,12 +17,11 @@ import struct
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Protocol
 
 from pydantic import BaseModel, ValidationError
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
-from webchart.api.auth import hash_api_key, ws_api_key
 from webchart.application.axes import x_ticks, y_ticks
 from webchart.application.interaction import nearest_points, range_summary
 from webchart.application.live import DataAppended, dataset_events
@@ -74,6 +73,22 @@ logger = logging.getLogger("webchart.session.stream")
 # 호버 지점 좌우로 원본을 찾을 폭 (화면 픽셀). 이보다 멀어도 이웃 행으로 찾는다.
 HOVER_SEARCH_PX = 8
 
+# WebSocket 종료 코드: 키·토큰이 없거나 틀림·폐기됨 / 남의 세션. 클라이언트는 다시 붙지 않는다.
+CLOSE_UNAUTHORIZED = 4401
+CLOSE_FORBIDDEN = 4403
+
+
+class SessionAccess(Protocol):
+    """연결의 접속 권한 (API 키 또는 임베드 토큰, api/auth.py)."""
+
+    def owns(self, state: SessionState) -> bool:
+        """이 세션을 열 수 있는지."""
+        ...
+
+    def is_valid(self) -> bool:
+        """키·토큰이 아직 유효한지 (폐기·만료되면 거짓)."""
+        ...
+
 
 @dataclass
 class Connection:
@@ -84,6 +99,7 @@ class Connection:
     state: SessionState
     meta: DatasetMeta
     render_slots: asyncio.Semaphore
+    access: SessionAccess
     send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     tasks: dict[str, asyncio.Task[None]] = field(default_factory=dict)
 
@@ -139,8 +155,8 @@ HANDLERS: dict[str, tuple[type[BaseModel], Handler]] = {
 }
 
 
-async def handle_ws_session(websocket: WebSocket, session_id: str) -> None:
-    """인터랙티브 차트 세션 하나의 WebSocket 처리."""
+async def handle_ws_session(websocket: WebSocket, session_id: str, access: SessionAccess) -> None:
+    """인터랙티브 차트 세션 하나의 WebSocket 처리. access는 api/v1/ws.py가 확인한 접속 권한이다."""
     await websocket.accept()
     try:
         state = await get_session(session_id)
@@ -150,17 +166,16 @@ async def handle_ws_session(websocket: WebSocket, session_id: str) -> None:
         await websocket.close()
         return
 
-    # 소유자 확인: 세션을 만든 API 키와 같은 키여야 한다 (인증이 꺼져 있었으면 None)
-    if state.owner_key_hash is not None:
-        if hash_api_key(ws_api_key(websocket)) != state.owner_key_hash:
-            await websocket.send_json(
-                ErrorMessage(code="FORBIDDEN", message="다른 사용자의 세션이다").model_dump()
-            )
-            await websocket.close(code=4403)
-            return
+    # 소유자 확인: 세션을 만든 API 키(또는 임베드 토큰)와 같아야 한다
+    if not access.owns(state):
+        await websocket.send_json(
+            ErrorMessage(code="FORBIDDEN", message="다른 사용자의 세션이다").model_dump()
+        )
+        await websocket.close(code=CLOSE_FORBIDDEN)
+        return
 
     connection = Connection(
-        websocket, session_id, state, meta, asyncio.Semaphore(settings.render_pool_size)
+        websocket, session_id, state, meta, asyncio.Semaphore(settings.render_pool_size), access
     )
     events = dataset_events.subscribe(state.dataset_id)
     connection.tasks["events"] = asyncio.ensure_future(_forward_appends(connection, events))
@@ -193,6 +208,13 @@ async def _forward_appends(connection: Connection, events: "asyncio.Queue[DataAp
 async def _receive_loop(connection: Connection) -> None:
     while True:
         raw = await connection.websocket.receive_text()
+        # 키·토큰을 폐기하면 열린 연결도 끊는다 (stat 한 번과 색인 조회라 메시지마다 해도 싸다)
+        if not connection.access.is_valid():
+            await connection.send_json(
+                ErrorMessage(code="UNAUTHORIZED", message="키 또는 임베드 토큰이 폐기·만료됐다")
+            )
+            await connection.websocket.close(code=CLOSE_UNAUTHORIZED)
+            return
         try:
             message = json.loads(raw)
             kind = message.get("type", "") if isinstance(message, dict) else ""

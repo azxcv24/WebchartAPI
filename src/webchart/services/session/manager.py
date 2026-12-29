@@ -5,7 +5,7 @@ import uuid
 from datetime import UTC, datetime
 
 from webchart.cache import redis_cache
-from webchart.core.errors import SessionNotFoundError
+from webchart.core.errors import SessionNotFoundError, WebchartError
 from webchart.models.chart import ChartSpec
 from webchart.models.session import SessionState, ViewportWindow
 
@@ -17,8 +17,15 @@ async def create_session(
     chart_config: ChartSpec,
     viewport: ViewportWindow,
     owner_key_hash: str | None = None,
+    owner_embed_token: str | None = None,
 ) -> SessionState:
-    """새 세션을 만들어 Redis에 저장한다."""
+    """새 세션을 만들어 Redis에 저장한다.
+
+    차트 명세의 데이터셋과 세션의 데이터셋이 같아야 한다 (권한은 dataset_id로 검사하므로,
+    다르면 남의 데이터셋을 명세에 넣어 읽을 수 있다).
+    """
+    if chart_config.dataset_id != dataset_id:
+        raise WebchartError("chart_config.dataset_id와 dataset_id가 다르다", "DATASET_MISMATCH")
     session_id = str(uuid.uuid4())
 
     state = SessionState(
@@ -27,6 +34,7 @@ async def create_session(
         chart_config=chart_config,
         viewport=viewport,
         owner_key_hash=owner_key_hash,
+        owner_embed_token=owner_embed_token,
     )
 
     await redis_cache.set_session(session_id, state.model_dump())

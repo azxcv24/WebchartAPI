@@ -5,7 +5,6 @@ CDN·브라우저 캐시를 그대로 쓸 수 있다.
 """
 
 import hashlib
-import hmac
 import json
 from pathlib import Path
 
@@ -44,33 +43,6 @@ def load_chart(chart_id: str) -> ChartSpec:
     if not path.exists():
         raise ChartNotFoundError(chart_id)
     return ChartSpec.model_validate_json(path.read_text())
-
-
-def embed_token(chart_id: str) -> str | None:
-    """임베드 URL용 토큰 (HMAC). 인증이 꺼져 있으면 None (토큰 없이 열린다).
-
-    `<img src>`나 CDN은 헤더를 붙일 수 없으므로, API 키 대신 차트 하나에만 유효한
-    토큰을 URL에 싣는다. 키 자체는 URL에 노출되지 않는다.
-    """
-    secret = _embed_secret()
-    if secret is None:
-        return None
-    return hmac.new(secret, chart_id.encode(), hashlib.sha256).hexdigest()[:32]
-
-
-def is_valid_token(chart_id: str, token: str | None) -> bool:
-    expected = embed_token(chart_id)
-    if expected is None:
-        return True
-    return token is not None and hmac.compare_digest(expected, token)
-
-
-def _embed_secret() -> bytes | None:
-    if settings.embed_secret:
-        return settings.embed_secret.encode()
-    if settings.api_keys:
-        return hashlib.sha256("\n".join(sorted(settings.api_keys)).encode()).digest()
-    return None
 
 
 def _chart_path(chart_id: str) -> Path:

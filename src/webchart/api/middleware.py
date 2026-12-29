@@ -63,18 +63,22 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         self._hits: dict[str, deque[float]] = {}
         self._since_sweep = 0
 
-    def _client_key(self, request: Request) -> str:
-        api_key = request.headers.get(settings.api_key_header)
-        # 유효한 키만 별도 버킷을 받는다. 아무 키나 붙여 IP 제한을 우회하지 못하게 한다.
-        from webchart.api.auth import key_is_valid
+    def _client_key(self, request: Request) -> tuple[str, int]:
+        """(버킷 키, 분당 상한). 유효한 키만 키별 버킷을 받는다.
 
-        if api_key and settings.api_keys and key_is_valid(api_key):
-            # 원본 키가 dict 키로 메모리에 남지 않도록 해시한다.
-            from webchart.api.auth import hash_api_key
+        아무 키나 붙여 IP 제한을 우회하지 못하게, 틀린 키는 IP 버킷으로 센다.
+        발급 키는 키마다 상한(rate_limit_per_minute)을 둘 수 있다.
+        """
+        from webchart.api.auth import request_api_key, resolve_principal
 
-            return f"key:{hash_api_key(api_key)}"
+        api_key = request_api_key(request)
+        principal = resolve_principal(api_key) if api_key else None
+        if principal is not None and principal.key_hash is not None:
+            # 원본 키가 dict 키로 메모리에 남지 않도록 해시를 쓴다
+            limit = principal.rate_limit_per_minute or settings.rate_limit_per_minute
+            return f"key:{principal.key_hash}", limit
         client = request.client
-        return f"ip:{client.host if client else 'unknown'}"
+        return f"ip:{client.host if client else 'unknown'}", settings.rate_limit_per_minute
 
     def _sweep(self, cutoff: float) -> None:
         """윈도가 모두 지난 키를 지운다. 락을 잡은 상태에서 호출한다."""
@@ -86,8 +90,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         if not settings.rate_limit_enabled or request.url.path == "/health":
             return await call_next(request)
 
-        limit = settings.rate_limit_per_minute
-        key = self._client_key(request)
+        key, limit = self._client_key(request)
         now = time.monotonic()
         cutoff = now - self._window_s
 

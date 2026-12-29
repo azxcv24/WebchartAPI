@@ -3,11 +3,13 @@
 범위 읽기는 infrastructure/raw_store.py(zone map + pyarrow)로 한다.
 """
 
+import json
 import logging
 import re
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pandas as pd
@@ -37,6 +39,8 @@ logger = logging.getLogger("webchart.data.access")
 # (`..`이면 데이터 디렉터리 전체를 가리킨다).
 _DATASET_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 
+OWNER_FILE = "owner.json"
+
 
 def dataset_dir(dataset_id: str) -> Path:
     """데이터셋 디렉터리. 형식에 맞지 않는 ID는 없는 데이터셋으로 본다."""
@@ -46,6 +50,42 @@ def dataset_dir(dataset_id: str) -> Path:
 
 
 _dataset_dir = dataset_dir
+
+
+def dataset_exists(dataset_id: str) -> bool:
+    try:
+        return (dataset_dir(dataset_id) / "meta.json").exists()
+    except DatasetNotFoundError:
+        return False
+
+
+def set_dataset_owner(dataset_id: str, tenant: str | None, created_by: str) -> None:
+    """데이터셋의 소유 테넌트를 기록한다. 데이터셋을 만들 때 meta.json보다 먼저 한 번 쓴다.
+
+    meta.json과 따로 두는 이유: meta.json은 인제스트·행 추가·피라미드가 여러 곳에서 새로 쓰므로,
+    거기 두면 어느 경로에서 소유자가 빠질 수 있다. 소유자 파일은 만든 뒤 다시 쓰지 않는다.
+    소유자 파일이 없으면 운영자만 본다 (닫힌 쪽 기본값).
+    """
+    directory = dataset_dir(dataset_id)
+    directory.mkdir(parents=True, exist_ok=True)
+    record = {
+        "tenant": tenant,
+        "created_by": created_by,
+        "created_at": datetime.now(UTC).isoformat(),
+    }
+    staging = directory / f".{OWNER_FILE}.tmp"
+    staging.write_text(json.dumps(record))
+    staging.replace(directory / OWNER_FILE)
+
+
+def dataset_owner(dataset_id: str) -> str | None:
+    """데이터셋의 소유 테넌트. 기록이 없거나(운영자가 만든 것, 이전 버전) 읽을 수 없으면 None."""
+    try:
+        path = dataset_dir(dataset_id) / OWNER_FILE
+        tenant = json.loads(path.read_text()).get("tenant")
+    except (DatasetNotFoundError, FileNotFoundError, ValueError, AttributeError):
+        return None
+    return tenant if isinstance(tenant, str) else None
 
 
 _update_locks: dict[str, threading.Lock] = {}
@@ -115,9 +155,14 @@ def read_sample(dataset_id: str, n: int = 100) -> pd.DataFrame:
     return pa.Table.from_batches(batches, schema=schema).to_pandas()
 
 
-def list_datasets(limit: int = 100, offset: int = 0) -> list[DatasetMeta]:
+def list_datasets(
+    limit: int = 100,
+    offset: int = 0,
+    visible: Callable[[str | None], bool] | None = None,
+) -> list[DatasetMeta]:
     """데이터셋 목록을 created_at 내림차순으로 페이지 단위로 돌려준다.
 
+    visible: 소유 테넌트 → 보여 줄지. 거른 뒤에 페이지를 나눈다. None이면 모두.
     meta.json을 읽지 못하는 디렉터리는 경고만 남기고 건너뛴다.
     """
     datasets_dir = settings.data_dir / "datasets"
@@ -130,6 +175,8 @@ def list_datasets(limit: int = 100, offset: int = 0) -> list[DatasetMeta]:
             continue
         meta_path = d / "meta.json"
         if not meta_path.exists():
+            continue
+        if visible is not None and not visible(dataset_owner(d.name)):
             continue
         try:
             metas.append(DatasetMeta.model_validate_json(meta_path.read_text()))

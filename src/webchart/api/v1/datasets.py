@@ -2,6 +2,9 @@
 
 업로드·원격 연결·피라미드 빌드는 202를 바로 돌려주고 백그라운드에서 처리한다.
 진행 상태는 데이터셋 메타데이터의 status로 확인한다.
+
+권한: 조회는 read, 바꾸는 일(업로드·연결·행 추가·피라미드·삭제)은 write 역할이 필요하다.
+데이터셋은 만든 키의 테넌트가 소유하고, 다른 테넌트에게는 없는 것처럼 404다.
 """
 
 import logging
@@ -9,12 +12,20 @@ import uuid
 from pathlib import Path
 from typing import Annotated, Any
 
-from fastapi import APIRouter, BackgroundTasks, File, Query, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Query, UploadFile
 from pydantic import BaseModel, Field
 
+from webchart.api.auth import (
+    Principal,
+    can_read,
+    can_write,
+    ensure_dataset_visible,
+    visible_dataset,
+)
 from webchart.config import settings
 from webchart.core.concurrency import run_in_thread
-from webchart.core.errors import WebchartError, webchart_error_to_http
+from webchart.core.errors import ForbiddenError, WebchartError, webchart_error_to_http
+from webchart.models.auth import TENANT_PATTERN
 from webchart.models.dataset import (
     DatasetCreateResponse,
     DatasetDetailResponse,
@@ -37,19 +48,40 @@ logger = logging.getLogger("webchart.api.datasets")
 
 router = APIRouter(prefix="/datasets", tags=["datasets"])
 
+# 운영자가 다른 테넌트 대신 데이터셋을 만들 때 쓰는 쿼리 파라미터
+TenantQuery = Annotated[
+    str | None,
+    Query(pattern=TENANT_PATTERN, description="운영자·admin 전용: 이 테넌트 소유로 만든다"),
+]
+
+
+def _claim_new_dataset(dataset_id: str, principal: Principal, tenant: str | None) -> None:
+    """새 데이터셋의 소유자를 기록한다. meta.json보다 먼저 써서 소유자 없이 보이는 순간이 없다.
+
+    tenant 지정은 모든 테넌트를 보는 키(운영자, admin)만 할 수 있다.
+    """
+    if tenant is not None and not principal.sees_all:
+        raise webchart_error_to_http(ForbiddenError("tenant 지정은 운영자·admin 키만 할 수 있다"))
+    access.set_dataset_owner(dataset_id, tenant or principal.tenant, principal.actor)
+
 
 @router.post("/upload", response_model=DatasetCreateResponse, status_code=202)
 async def upload_dataset(
     background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
+    tenant: TenantQuery = None,
+    principal: Principal = Depends(can_write),
 ):
     """데이터 파일(CSV, Parquet, JSON, Excel)을 올린다. Parquet 변환은 백그라운드에서 한다."""
+    if tenant is not None and not principal.sees_all:
+        raise webchart_error_to_http(ForbiddenError("tenant 지정은 운영자·admin 키만 할 수 있다"))
     try:
         temp_path = await save_upload(file)
     except WebchartError as e:
         raise webchart_error_to_http(e)
 
     dataset_id = str(uuid.uuid4())
+    _claim_new_dataset(dataset_id, principal, tenant)
     write_initial_meta(
         dataset_id=dataset_id,
         name=Path(file.filename or dataset_id).stem,
@@ -92,8 +124,13 @@ def _schedule_auto_pyramid(dataset_id: str) -> None:
 async def connect_remote(
     spec: RemoteSourceSpec,
     background_tasks: BackgroundTasks,
+    tenant: TenantQuery = None,
+    principal: Principal = Depends(can_write),
 ):
-    """원격 데이터 소스(S3, HTTP, FTP, SFTP, SMB, ClickHouse 등)를 Parquet로 가져온다."""
+    """원격 데이터 소스(S3, HTTP, FTP, SFTP, SMB, ClickHouse 등)를 Parquet로 가져온다.
+
+    접속 정보(credentials)는 이번 가져오기에만 쓰고 저장하지 않는다.
+    """
     from webchart.services.ingest.registry import get_backend
 
     try:
@@ -102,6 +139,7 @@ async def connect_remote(
         raise webchart_error_to_http(e)
 
     dataset_id = str(uuid.uuid4())
+    _claim_new_dataset(dataset_id, principal, tenant)
     write_initial_meta(
         dataset_id=dataset_id,
         name=Path(spec.uri).name or dataset_id,
@@ -130,17 +168,20 @@ async def connect_remote(
 async def list_datasets(
     limit: Annotated[int, Query(ge=1, le=500)] = 100,
     offset: Annotated[int, Query(ge=0)] = 0,
+    principal: Principal = Depends(can_read),
 ):
-    """데이터셋 목록 (최신순, 페이지 단위)."""
-    datasets = access.list_datasets(limit=limit, offset=offset)
+    """데이터셋 목록 (최신순, 페이지 단위). 이 키가 볼 수 있는 것만."""
+    datasets = access.list_datasets(
+        limit=limit, offset=offset, visible=None if principal.sees_all else principal.can_see
+    )
     return [DatasetDetailResponse(**d.model_dump()) for d in datasets]
 
 
 @router.get("/{dataset_id}", response_model=DatasetDetailResponse)
-async def get_dataset(dataset_id: str):
+async def get_dataset(dataset_id: str, principal: Principal = Depends(can_read)):
     """데이터셋 메타데이터를 조회한다."""
     try:
-        meta = access.get_dataset_meta(dataset_id)
+        meta = visible_dataset(dataset_id, principal)
     except WebchartError as e:
         raise webchart_error_to_http(e)
 
@@ -148,10 +189,10 @@ async def get_dataset(dataset_id: str):
 
 
 @router.get("/{dataset_id}/schema")
-async def get_dataset_schema(dataset_id: str):
+async def get_dataset_schema(dataset_id: str, principal: Principal = Depends(can_read)):
     """컬럼 스키마와 컬럼별 통계를 조회한다."""
     try:
-        meta = access.get_dataset_meta(dataset_id)
+        meta = visible_dataset(dataset_id, principal)
     except WebchartError as e:
         raise webchart_error_to_http(e)
 
@@ -162,10 +203,11 @@ async def get_dataset_schema(dataset_id: str):
 async def preview_dataset(
     dataset_id: str,
     rows: Annotated[int, Query(ge=1, le=1000)] = 100,
+    principal: Principal = Depends(can_read),
 ):
     """데이터셋 앞쪽 N행을 미리 본다."""
     try:
-        meta = access.get_dataset_meta(dataset_id)
+        meta = visible_dataset(dataset_id, principal)
         sample = await run_in_thread(access.read_sample, dataset_id, rows)
     except WebchartError as e:
         raise webchart_error_to_http(e)
@@ -183,7 +225,9 @@ async def preview_dataset(
     response_model=PyramidBuildResponse,
     status_code=202,
 )
-async def build_pyramid_endpoint(dataset_id: str, req: PyramidBuildRequest):
+async def build_pyramid_endpoint(
+    dataset_id: str, req: PyramidBuildRequest, principal: Principal = Depends(can_write)
+):
     """x 컬럼 하나에 대한 다중 해상도 집계 피라미드를 백그라운드에서 만든다.
 
     완료 여부는 GET /{dataset_id}/pyramids로 확인한다. 피라미드가 있으면 줌아웃 화면을
@@ -195,7 +239,7 @@ async def build_pyramid_endpoint(dataset_id: str, req: PyramidBuildRequest):
     from webchart.application.pyramid_jobs import schedule_pyramid_build
 
     try:
-        access.get_dataset_meta(dataset_id)  # 없으면 404
+        ensure_dataset_visible(dataset_id, principal)  # 없거나 남의 것이면 404
     except WebchartError as e:
         raise webchart_error_to_http(e)
 
@@ -226,7 +270,9 @@ class AppendRowsResponse(BaseModel):
 
 
 @router.post("/{dataset_id}/rows", response_model=AppendRowsResponse)
-async def append_rows(dataset_id: str, request: AppendRowsRequest) -> AppendRowsResponse:
+async def append_rows(
+    dataset_id: str, request: AppendRowsRequest, principal: Principal = Depends(can_write)
+) -> AppendRowsResponse:
     """행을 실시간으로 추가한다 (계획 문서 4.3).
 
     피라미드는 다시 빌드하지 않고 추가된 행만 merge한다. 그림이 바뀐 x 구간의 타일만
@@ -235,6 +281,7 @@ async def append_rows(dataset_id: str, request: AppendRowsRequest) -> AppendRows
     from webchart.application.append import append_columns
 
     try:
+        ensure_dataset_visible(dataset_id, principal)
         result = await run_in_thread(append_columns, dataset_id, request.columns)
     except WebchartError as e:
         raise webchart_error_to_http(e)
@@ -248,17 +295,19 @@ async def append_rows(dataset_id: str, request: AppendRowsRequest) -> AppendRows
 
 
 @router.get("/{dataset_id}/pyramids", response_model=dict[str, PyramidInfo])
-async def list_pyramids(dataset_id: str):
+async def list_pyramids(dataset_id: str, principal: Principal = Depends(can_read)):
     """이미 만든 피라미드 목록. 키는 x 컬럼 이름이다."""
     try:
-        meta = access.get_dataset_meta(dataset_id)
+        meta = visible_dataset(dataset_id, principal)
     except WebchartError as e:
         raise webchart_error_to_http(e)
     return meta.pyramids
 
 
 @router.delete("/{dataset_id}", status_code=204)
-async def delete_dataset(dataset_id: str, background_tasks: BackgroundTasks):
+async def delete_dataset(
+    dataset_id: str, background_tasks: BackgroundTasks, principal: Principal = Depends(can_write)
+):
     """데이터셋과 그것을 참조하는 세션·타일 캐시를 지운다.
 
     Redis(L2) 타일은 수가 많을 수 있어 응답 뒤 백그라운드에서 지운다. 지우기 전에도 같은
@@ -269,6 +318,7 @@ async def delete_dataset(dataset_id: str, background_tasks: BackgroundTasks):
     from webchart.cache.redis_cache import delete_sessions_for_dataset
 
     try:
+        ensure_dataset_visible(dataset_id, principal)
         access.delete_dataset(dataset_id)
     except WebchartError as e:
         raise webchart_error_to_http(e)

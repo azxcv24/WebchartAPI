@@ -100,12 +100,33 @@ class PyramidBuildingError(WebchartError):
         self.x_column = x_column
 
 
+class ApiKeyNotFoundError(WebchartError):
+    def __init__(self, key_id: str):
+        super().__init__(f"API key not found: {key_id}", "API_KEY_NOT_FOUND")
+
+
+class EmbedTokenNotFoundError(WebchartError):
+    def __init__(self, token_id: str):
+        super().__init__(f"Embed token not found: {token_id}", "EMBED_TOKEN_NOT_FOUND")
+
+
+class ForbiddenError(WebchartError):
+    """인증은 됐지만 이 일을 할 권한(역할)이 없다."""
+
+    def __init__(self, message: str):
+        super().__init__(message, "FORBIDDEN")
+
+
 def webchart_error_to_http(err: WebchartError) -> HTTPException:
     """WebchartError를 HTTPException으로 바꾼다. 매핑에 없는 code는 500이다."""
     status_map = {
         "DATASET_NOT_FOUND": status.HTTP_404_NOT_FOUND,
         "SESSION_NOT_FOUND": status.HTTP_404_NOT_FOUND,
         "CHART_NOT_FOUND": status.HTTP_404_NOT_FOUND,
+        "API_KEY_NOT_FOUND": status.HTTP_404_NOT_FOUND,
+        "EMBED_TOKEN_NOT_FOUND": status.HTTP_404_NOT_FOUND,
+        "FORBIDDEN": status.HTTP_403_FORBIDDEN,
+        "DATASET_MISMATCH": status.HTTP_400_BAD_REQUEST,
         "UNSUPPORTED_FORMAT": status.HTTP_400_BAD_REQUEST,
         "PROTOCOL_NOT_SUPPORTED": status.HTTP_400_BAD_REQUEST,
         "FILE_TOO_LARGE": status.HTTP_413_CONTENT_TOO_LARGE,

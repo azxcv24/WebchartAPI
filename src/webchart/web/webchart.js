@@ -16,9 +16,10 @@ const PYRAMID_RETRY_MS = 3000;  // 피라미드를 만드는 중(PYRAMID_BUILDIN
 export class WebChart {
   /**
    * @param {HTMLElement} container
-   * @param {{baseUrl?: string, sessionId: string, apiKey?: string,
+   * @param {{baseUrl?: string, sessionId: string, apiKey?: string, embedToken?: string,
    *          domain: [number, number], tileSize?: number, formatX?: (x:number)=>string}} options
    *   domain: x 전체 범위 (정규 좌표, 데이터셋 스키마의 min_numeric/max_numeric)
+   *   embedToken: apiKey 대신 쓰는 임베드 토큰
    */
   constructor(container, options) {
     this.options = { baseUrl: "", tileSize: 512, formatX: (x) => x.toPrecision(6), ...options };
@@ -45,7 +46,7 @@ export class WebChart {
     this.#connect();
   }
 
-  // --- 화면 좌표 -------------------------------------------------------------
+  // --- 화면 좌표 ---
 
   get dpr() { return [4, 2, 1].find((d) => window.devicePixelRatio >= d) || 1; }
   get width() { return this.overlay.clientWidth; }
@@ -74,19 +75,24 @@ export class WebChart {
     this.#draw();
   }
 
-  // --- 서버 연결 -------------------------------------------------------------
+  // --- 서버 연결 ---
 
   #connect() {
-    const { baseUrl, sessionId, apiKey } = this.options;
+    const { baseUrl, sessionId, apiKey, embedToken } = this.options;
     const origin = baseUrl || location.origin;
     const url = new URL(`/api/v1/ws/${sessionId}`, origin.replace(/^http/, "ws"));
     if (apiKey) url.searchParams.set("api_key", apiKey);
+    if (embedToken) url.searchParams.set("embed_token", embedToken);
     this.socket = new WebSocket(url);
     this.socket.binaryType = "arraybuffer";
     this.socket.onopen = () => this.#requestViewport();
     this.socket.onmessage = (event) =>
       typeof event.data === "string" ? this.#onJson(JSON.parse(event.data)) : this.#onTile(event.data);
-    this.socket.onclose = () => setTimeout(() => this.#connect(), 1000);
+    this.socket.onclose = (event) => {
+      // 4401 키·토큰 무효, 4403 남의 세션: 다시 붙지 않는다
+      if (event.code === 4401 || event.code === 4403) { this.onClosed?.(event.code); return; }
+      setTimeout(() => this.#connect(), 1000);
+    };
   }
 
   #send(message) {
@@ -176,7 +182,7 @@ export class WebChart {
     this.#draw();
   }
 
-  // --- 입력 ------------------------------------------------------------------
+  // --- 입력 ---
 
   #bindPointer() {
     const target = this.overlay;
@@ -248,7 +254,7 @@ export class WebChart {
     });
   }
 
-  // --- 그리기 ----------------------------------------------------------------
+  // --- 그리기 ---
 
   #draw() {
     this.#drawTiles();

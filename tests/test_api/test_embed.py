@@ -71,15 +71,29 @@ def test_xyz_tiles(client, dataset):
 
 
 def test_embed_requires_token_when_auth_is_on(client, dataset, require_auth):
-    registered = client.post("/api/v1/charts", json=SPEC, headers={"X-API-Key": require_auth})
-    body = registered.json()
-    assert body["token"] and "token=" in body["image_url"]
-
-    assert client.get(body["image_url"]).status_code == 200  # 토큰으로 열린다
-    bare = body["image_url"].split("?")[0]
+    key = {"X-API-Key": require_auth}
+    body = client.post("/api/v1/charts", json=SPEC, headers=key).json()
+    # 이전 방식 토큰은 기본으로 꺼져 있다: 등록 응답의 URL에는 토큰이 없다
+    assert body["token"] is None and "token=" not in body["image_url"]
+    bare = body["image_url"]
     assert client.get(bare).status_code == 401
-    assert client.get(bare + "?token=" + "0" * 32).status_code == 401
-    assert client.get(bare, headers={"X-API-Key": require_auth}).status_code == 200
+    assert client.get(bare, headers=key).status_code == 200
+
+    created = client.post(body["embed_tokens_url"], json={}, headers=key).json()
+    assert client.get(created["image_url"]).status_code == 200  # 임베드 토큰으로 열린다
+    assert client.get(bare + "?token=wce_" + "0" * 32).status_code == 401
+
+
+def test_legacy_tokens_only_when_enabled(client, dataset, require_auth, monkeypatch):
+    key = {"X-API-Key": require_auth}
+    monkeypatch.setattr(settings, "embed_legacy_tokens", True)
+    body = client.post("/api/v1/charts", json=SPEC, headers=key).json()
+    assert body["token"] and client.get(body["image_url"]).status_code == 200
+    # 이전 방식 토큰으로는 iframe 인터랙티브 세션을 열 수 없다
+    session = client.post(f"/api/v1/charts/{body['chart_id']}/embed-session?token={body['token']}")
+    assert session.status_code == 401
+    monkeypatch.setattr(settings, "embed_legacy_tokens", False)
+    assert client.get(body["image_url"]).status_code == 401
 
 
 def test_unknown_chart_is_404(client, dataset):

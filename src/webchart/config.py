@@ -101,15 +101,21 @@ class Settings(BaseSettings):
     cors_allow_origins: list[str] = ["http://localhost:3000"]
     cors_allow_credentials: bool = False
 
-    # API 키 인증. 빈 목록이면 인증을 끈다 (개발용).
-    # 운영에서는 WEBCHART_API_KEYS='["key1", "key2"]'처럼 지정한다.
+    # 운영자 API 키 (모든 테넌트의 데이터, 키 관리). 이 목록이 비고 발급한 키도 없으면
+    # 인증을 끈다 (개발용). 운영에서는 WEBCHART_API_KEYS='["key1", "key2"]'처럼 지정한다.
     api_keys: list[str] = []
     api_key_header: str = "X-API-Key"
-    # 임베드 이미지·XYZ 타일 URL 토큰의 HMAC 비밀값. 비우면 api_keys에서 만든다
-    # (키를 바꾸면 기존 임베드 URL이 무효가 되므로, 운영에서는 따로 지정하는 것이 좋다).
+    # 운영자 키 외에 키를 발급할 수 있다 (/api/v1/admin/keys, python -m webchart.cli keys).
+    # 발급 키는 data_dir/auth/api_keys.json에 해시로 둔다. 키 파일이 있으면 인증이 켜진다.
+
+    # 임베드 토큰(/api/v1/charts/{id}/embed-tokens)의 기본 만료는 발급 요청에서 정한다 (기본 30일).
+    # v0.3까지의 임베드 토큰(차트 ID의 HMAC, 만료·폐기 없음)을 계속 받을지. 기본은 끈다.
+    embed_legacy_tokens: bool = False
+    # 이전 방식 토큰의 HMAC 비밀값. 비우면 api_keys에서 만든다
     embed_secret: str = ""
 
-    # 요청 속도 제한 (분당 횟수, API 키별. 인증이 꺼져 있으면 클라이언트 IP별).
+    # 요청 속도 제한 (분당 횟수, API 키별. 키가 없는 요청은 클라이언트 IP별).
+    # 발급 키는 키마다 rate_limit_per_minute로 바꿀 수 있다.
     # 워커 프로세스 메모리에 세므로, 워커가 여럿이면 스티키 세션 LB와 함께 쓰거나
     # Redis 기반 limiter로 바꿔야 한다.
     rate_limit_per_minute: int = 120
