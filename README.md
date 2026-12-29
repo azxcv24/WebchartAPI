@@ -195,6 +195,29 @@ curl -X POST http://localhost:8000/api/v1/charts/9b1e…/embed-tokens -H 'Conten
 - 시간대: ① `x_axis.timezone` ② 컬럼에 저장된 시간대 ③ 시간대 없는 컬럼은 저장된 값 그대로
 - 이전 형식(`chart_type`, `y_columns`)도 받는다. 자동으로 레이어로 바뀐다. `chart_type`에도 새 종류 이름을 쓸 수 있고, `range`·`stacked_*`는 `y_columns`를 한 레이어의 `columns`로 쓴다.
 
+### 명세를 대충 적어도 된다
+
+필드를 다 채우지 않아도 서버가 데이터셋을 보고 맞춘다. 무엇을 고쳤는지는 응답의 `notes`(이미지는 `X-Webchart-Notes` 헤더, 퍼센트 인코딩한 JSON 배열)로 알려 준다. `POST /api/v1/charts/resolve`는 그리지 않고 맞춘 명세만 돌려준다.
+
+```jsonc
+{ "dataset_id": "…" }                                       // x: 정렬·시간 컬럼, y: 수치 컬럼 (최대 4개)
+{ "dataset_id": "…", "y": "temp, load", "kind": "막대" }   // 종류는 한·영 별칭 ("캔들", "누적 막대", "Line Chart" …)
+{ "dataset_id": "…", "x": "Time", "y": "Temprature" }      // 대소문자·기호·오타 → `timestamp`, `temperature (C)`
+{ "dataset_id": "…", "y": "price", "y2": "volume", "x_range": ["2026-01-01", "2026-02-01"], "size": "800x400" }
+{ "dataset_id": "…", "kind": "candle" }                      // 시가·고가·저가·종가 컬럼을 찾아 캔들 + 거래량 막대
+```
+
+| 무엇 | 맞추는 방법 |
+|---|---|
+| 컬럼 이름 | 정확히 같은 이름 → 대소문자만 다른 이름 → 공백·밑줄·기호를 뺀 이름 → 앞부분이 같은 컬럼이 하나뿐 → 오타(가장 가까운 이름 하나가 두드러질 때). 못 맞추면 비슷한 컬럼을 알려 주는 422 `INVALID_CHART_SPEC` |
+| x축 | 빼면 정렬 컬럼 → 첫 시간 컬럼 → 첫 수치 컬럼 |
+| y | 빼면 수치 컬럼(ID·번호 같은 이름은 뺀다). OHLC 이름(open/high/low/close, 시가/고가/저가/종가)이 모두 있으면 캔들, 거래량 컬럼은 오른쪽 축 막대. `range`는 low/high·min/max·하한/상한 이름을 고른다 |
+| 종류 | `kind`·`type`·`chart`·`chart_type`에 별칭. 레이어를 문자열 하나(`"price"`)로, 레이어 안에 `y`·`type`·`color`를 바로 적어도 된다 |
+| x범위 | `x_range`에 날짜 문자열이나 `"2026-01-01 ~ 2026-02-01"`. 시간 축에 epoch 초·밀리초를 주면 데이터 범위를 보고 단위를 맞춘다. 임베드 이미지의 `x0`/`x1`도 같다 |
+| 그 밖 | `size: "800x400"`, `width: "800px"`, 64~8192px 밖은 잘라 맞춘다. 필드 이름 오타(`titel`)는 고치고 모르는 필드는 무시한다 |
+
+등록한 차트(`POST /api/v1/charts`)는 맞춘 명세를 저장하므로, 나중에 `GET /api/v1/charts/{id}`로 정확한 명세를 볼 수 있다.
+
 ---
 
 ## 어떻게 왜곡 없이 그리나
@@ -326,8 +349,9 @@ python -m webchart.cli keys revoke key_…
 
 | Method | Endpoint | 설명 |
 |---|---|---|
-| POST | `/api/v1/charts/render` | 이미지 한 장. 헤더 `X-Webchart-Exact`, `X-Webchart-Source`, `X-Data-Points` |
-| POST | `/api/v1/charts` | 차트 등록 → `chart_id`(명세의 내용 해시) |
+| POST | `/api/v1/charts/render` | 이미지 한 장. 헤더 `X-Webchart-Exact`, `X-Webchart-Source`, `X-Data-Points`, `X-Webchart-Notes`(명세를 고쳤으면) |
+| POST | `/api/v1/charts/resolve` | 그리지 않고 데이터셋에 맞춘 명세와 `notes`만 |
+| POST | `/api/v1/charts` | 차트 등록 → `chart_id`(맞춘 명세의 내용 해시), `notes` |
 | POST | `/api/v1/charts/{id}/embed-tokens` | 임베드 토큰 발급 → `<iframe>`·`<img>` 태그와 URL (write) |
 | GET / DELETE | `/api/v1/embed-tokens`, `/{token_id}` | 임베드 토큰 목록 / 폐기 |
 | GET | `/embed/{id}?token=` | iframe용 인터랙티브 차트 페이지 |

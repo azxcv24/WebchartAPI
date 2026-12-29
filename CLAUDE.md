@@ -40,7 +40,9 @@ src/webchart/
 │                           #   api_keys, embed_tokens
 ├── services/
 │   ├── ingest/             # 커넥터, batch_source(배치 읽기), sorted_layout(x 정렬 저장·바깥 정렬),
-│   │                       #   time_columns, s3_pinning(S3 IP 고정)
+│   │                       #   time_columns(시간 형식 추측), s3_pinning(S3 IP 고정),
+│   │                       #   text_layout·text_numbers·json_layout·column_plan(표본으로 추측),
+│   │                       #   ingest_options(옵션·ingest_notes)
 │   ├── data/               # access(메타·read_window), x_domain(정규 좌표), downsample(이전 호환 근사)
 │   ├── render/             # matplotlib_renderer, painters(레지스트리)
 │   └── session/            # manager, stream(WS v2)
@@ -113,6 +115,9 @@ application/spec_resolution.py가 데이터셋에 맞춘다: 컬럼 이름(대�
 고친 내용은 `notes`(이미지는 `X-Webchart-Notes`)로 돌려주고, 등록 차트는 맞춘 명세를 저장한다.
 렌더 경로(타일·정적)는 맞춘 명세만 본다. 새 레이어 필드에 컬럼 이름이 들어가면
 `_match_layer_columns`에도 넣는다.
+인제스트도 같다: 텍스트·JSON·엑셀은 파일 앞부분과 곳곳의 표본으로 인코딩·구분자·제목 줄·헤더·결측 표기·
+글자 숫자·시간 형식을 추측하고(표본이 모두 읽힐 때만 바꾼다), 추측한 것을 `meta.ingest_notes`에 남긴다.
+업로드 폼·connect `options`의 옵션이 추측보다 우선한다. Parquet·ClickHouse처럼 타입이 있는 원본은 추측하지 않는다.
 
 ## Common Commands
 
@@ -152,7 +157,9 @@ ruff format src/ tests/ scripts/
 - 비동기 I/O 우선. 막히는 작업은 `run_in_thread`(렌더 스레드 풀), 짧은 대화형 작업(프레임 계획·호버·구간
   통계)은 `run_interactive`(대화형 풀), 그리기는 `paint`(프로세스 풀, 인자는 pickle 가능해야 한다)
 - 데이터 수집 커넥터는 `IngestBackend` 프로토콜 구현
-- 새 차트 종류는 `application/layers.py`의 PROJECTIONS와 `services/render/painters.py`의 PAINTERS에 등록
+- 새 차트 종류는 `application/layers.py`의 PROJECTIONS와 `services/render/painters.py`의 PAINTERS에 등록하고,
+  별칭은 `models/chart_input.py`, 여러 컬럼·OHLC 종류면 models/chart.py의 종류 묶음(MULTI_COLUMN_LAYER_KINDS 등)에 넣는다.
+  지금 종류: line, area, step, band, range, bar, stem, stacked_bar, stacked_area, candlestick, ohlc, scatter, heatmap
 - 캐시 키 형식: `{type}:{dataset_id}:{...}` (타일: `tile:{dataset}:{data_version}:{그림 해시}:{z}-{i}@{dpr}x:e{세대}`)
 - 에러 응답은 `core/errors.py`의 커스텀 예외 계층 사용
 - 환경 변수 기반 설정 (Pydantic Settings)
