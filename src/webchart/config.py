@@ -94,7 +94,16 @@ class Settings(BaseSettings):
     live_events: Literal["redis", "local"] = "redis"
 
     # 업로드를 받는 파일 확장자
-    allowed_upload_extensions: list[str] = [".csv", ".parquet", ".json", ".xlsx", ".tsv"]
+    allowed_upload_extensions: list[str] = [
+        ".csv",
+        ".tsv",
+        ".txt",
+        ".parquet",
+        ".json",
+        ".jsonl",
+        ".ndjson",
+        ".xlsx",
+    ]
 
     # CORS 허용 출처 목록. CORS 규격상 자격 증명을 켜면 "*"를 쓸 수 없으므로 출처를 하나씩
     # 적는다.

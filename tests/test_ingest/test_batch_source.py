@@ -186,7 +186,7 @@ def test_open_batches_rejects_unknown_format(tmp_path):
     from webchart.core.errors import UnsupportedFormatError
 
     with pytest.raises(UnsupportedFormatError):
-        open_batches(tmp_path / "data.txt")
+        open_batches(tmp_path / "data.bin")
 
 
 def test_parquet_sources_are_read_without_pre_buffering(tmp_path, monkeypatch):

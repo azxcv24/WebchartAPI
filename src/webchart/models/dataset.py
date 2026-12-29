@@ -160,6 +160,8 @@ class DatasetMeta(BaseModel):
     # x 컬럼 이름 → 지금 만드는 중인 피라미드. 다 만들면 pyramids로 옮긴다. 빌드 중에도 진행
     # 파일이 가리키는 완성 구간은 읽을 수 있다 (infrastructure/pyramid_store.py 점진 빌드).
     pyramid_builds: dict[str, PyramidInfo] = Field(default_factory=dict)
+    # 인제스트가 추측한 것(인코딩, 구분자, 헤더, 숫자 표기, 시간 형식 …)과 결측이 된 값 요약
+    ingest_notes: list[str] = Field(default_factory=list)
 
 
 class RemoteSourceSpec(BaseModel):
@@ -207,6 +209,7 @@ class DatasetDetailResponse(BaseModel):
     source_format: str
     created_at: datetime
     error_message: str | None = None
+    ingest_notes: list[str] = Field(default_factory=list)
 
 
 class DatasetPreviewResponse(BaseModel):
