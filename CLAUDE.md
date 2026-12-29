@@ -20,19 +20,24 @@ WebchartAPI는 대용량 데이터(수백 GB)를 서버사이드에서 차트로
 ```
 src/webchart/
 ├── main.py, config.py      # 앱 팩토리(lifespan: 렌더 풀·그리기 프로세스 풀·Redis), 설정
-├── api/                    # HTTP·WS 엔드포인트, 인증, /viewer
-├── models/                 # Pydantic API 모델 (ChartSpec v2 레이어+축, WS v2 메시지, DatasetMeta)
+├── cli.py                  # python -m webchart.cli keys create|list|revoke
+├── api/                    # HTTP·WS 엔드포인트, auth(키·역할·테넌트·임베드 세션 접근),
+│                           #   specs(명세를 데이터셋에 맞춤), /viewer·/embed
+├── models/                 # Pydantic API 모델 (ChartSpec v2 레이어+축, WS v2 메시지, DatasetMeta,
+│                           #   auth), chart_input(느슨한 명세 줄임 표기·별칭)
 ├── domain/                 # 순수 로직, numpy만, mypy --strict
 │   ├── geometry.py         #   XRange, BucketGrid, PixelLattice, TileAddress, ScreenTransform
 │   ├── bucket_stats.py     #   BucketStats 모노이드 + 벡터 커널
 │   ├── projection.py       #   M4, band, bar, candle, 밀도
 │   ├── y_range.py          #   YRange, 정책, matplotlib과 같은 자동 스케일
 │   └── ticks.py            #   수치·시간 눈금
-├── infrastructure/         # raw_store(정렬 Parquet + zone map), pyramid_store(.npy mmap)
+├── infrastructure/         # raw_store(정렬 Parquet + zone map), pyramid_store(.npy mmap),
+│                           #   auth_store(키·임베드 토큰 JSON, 파일 락)
 ├── application/            # 유스케이스: windows(경로 선택), view_regroup(정적 재묶기), tiles,
 │                           #   static_chart, layers(레지스트리),
 │                           #   y_ranges, density, interaction, pyramids, pyramid_jobs(자동 빌드),
-│                           #   append, live, axes, chart_registry
+│                           #   append, live, axes, chart_registry, spec_resolution(명세 맞추기),
+│                           #   api_keys, embed_tokens
 ├── services/
 │   ├── ingest/             # 커넥터, batch_source(배치 읽기), sorted_layout(x 정렬 저장·바깥 정렬),
 │   │                       #   time_columns, s3_pinning(S3 IP 고정)
@@ -91,6 +96,24 @@ crosshair · range_stats · data_appended.
 영향받은 타일만 캐시 키 변경(tile epoch) + WS 알림(Redis pub/sub, 워커 여러 개).
 행 추가와 피라미드 빌드는 데이터셋별 잠금(`exclusive_update`, 파일 락)을 같이 쓴다.
 
+### 인증·테넌트·임베드
+운영자 키(`WEBCHART_API_KEYS`)는 모든 데이터셋을 본다. 발급 키(`/admin/keys`, CLI)는 SHA-256만
+`data_dir/auth/api_keys.json`에 두고, 역할(read < write < admin)과 테넌트를 가진다. 데이터셋은 만든 키의
+테넌트가 소유한다(`datasets/{id}/owner.json`, meta보다 먼저 쓰고 바꾸지 않는다). 남의 테넌트 데이터셋은
+404다. 키 파일이 생기면 키를 모두 폐기해도 인증은 켜진 채다(fail closed). 서버 로컬 파일(`file://`)
+인제스트는 운영자만 한다. 임베드는 차트 하나에 묶인 토큰(`wce_`, 만료·허용 origin·보기 전용·폐기)으로
+이미지·타일·iframe(`/embed/{chart_id}`, CSP frame-ancestors)을 연다. WS는 메시지마다 키·토큰이 아직
+유효한지 다시 보고, 폐기되면 4401로 닫는다.
+
+### 느슨한 입력 ("대충 넣어도 얼추 맞춘다")
+ChartSpec 검증기(models/chart_input.py)가 줄임 표기(`x`, `y`, `y2`, `kind` 별칭(한·영), `size`,
+문자열 레이어, 필드 이름 오타)를 고치고 크기를 잘라 맞춘다. API 경계(api/specs.py)에서
+application/spec_resolution.py가 데이터셋에 맞춘다: 컬럼 이름(대소문자·기호·앞부분·오타), 자동 x
+(정렬 → 시간 → 수치), 자동 y(수치 컬럼, OHLC면 캔들 + 거래량), 날짜 문자열·epoch 초 x범위.
+고친 내용은 `notes`(이미지는 `X-Webchart-Notes`)로 돌려주고, 등록 차트는 맞춘 명세를 저장한다.
+렌더 경로(타일·정적)는 맞춘 명세만 본다. 새 레이어 필드에 컬럼 이름이 들어가면
+`_match_layer_columns`에도 넣는다.
+
 ## Common Commands
 
 ```bash
@@ -143,6 +166,6 @@ WEBCHART_REDIS_URL=redis://localhost:6379/0
 WEBCHART_DATA_DIR=/data/webchart          # 원본 Parquet·피라미드 저장 경로
 WEBCHART_TILE_SIZE=512                    # 타일 픽셀 크기 (2의 거듭제곱)
 WEBCHART_PAINT_PROCESSES=8                # matplotlib 그리기 프로세스 수 (0이면 스레드)
-WEBCHART_API_KEYS='["key1"]'              # 비우면 인증 꺼짐 (개발용)
+WEBCHART_API_KEYS='["key1"]'              # 운영자 키. 비우고 발급 키도 없으면 인증 꺼짐 (개발용)
 WEBCHART_LOCAL_INGEST_ROOT=/srv/shared    # file:// 인제스트 허용 디렉터리 (비우면 거부)
 ```
