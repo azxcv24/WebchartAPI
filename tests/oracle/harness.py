@@ -19,8 +19,10 @@ from webchart.domain.geometry import TileAddress, XRange
 from webchart.domain.y_range import YRange
 from webchart.models.chart import AxisConfig, ChartSpec, ChartType
 from webchart.models.dataset import ColumnInfo, DatasetMeta
+from webchart.services.data.access import get_dataset_meta
 from webchart.services.ingest.upload import convert_to_parquet
 from webchart.services.render.matplotlib_renderer import AxisTicks, MatplotlibRenderer, raw_drawings
+from webchart.services.render.painters import paint
 from webchart.testing.raster import (
     RasterDiff,
     compare_envelopes,
@@ -138,8 +140,9 @@ def render_reference_chart(spec: ChartSpec, frame: pd.DataFrame, x_info: ColumnI
     drawings = raw_drawings(spec, frame)
     probe = Figure(figsize=(spec.width / 100, spec.height / 100))
     probe_axes = probe.add_subplot(111)
-    for drawing in drawings:
-        probe_axes.plot(drawing.shape.x, drawing.shape.y)
+    for index, drawing in enumerate(drawings):
+        # 같은 페인터로 그려 자동 범위를 잡는다 (stem·area의 기준선도 범위에 들어간다)
+        paint(probe_axes, drawing.shape, drawing.layer, index)
     if spec.x_axis.range is not None:
         probe_axes.set_xlim(*spec.x_axis.range)
     view = XRange(*probe_axes.get_xlim())
@@ -148,6 +151,21 @@ def render_reference_chart(spec: ChartSpec, frame: pd.DataFrame, x_info: ColumnI
     ticks = AxisTicks(x=x_ticks(spec, x_info, view, width_px), y={"y": y_ticks(y_range, height_px)})
     with matplotlib.rc_context({"path.simplify": False}):
         return painter.render_chart(spec, drawings, view, None, ticks)
+
+
+def diff_static_against_reference(client, frame: pd.DataFrame, spec: ChartSpec):
+    """정적 렌더(/charts/render) 결과를 원본 전체를 그린 완성 차트와 비교한다.
+
+    Returns:
+        (RasterDiff, 응답 헤더)
+    """
+    response = client.post("/api/v1/charts/render", json=spec.model_dump(mode="json"))
+    assert response.status_code == 200, response.text
+    x_info = next(c for c in get_dataset_meta(spec.dataset_id).columns if c.name == X_COLUMN)
+    expected = ink_mask(decode_png(render_reference_chart(spec, frame, x_info)))
+    actual = ink_mask(decode_png(response.content))
+    assert expected.shape == actual.shape, "축 라벨 폭이 달라 그림 크기부터 다르다"
+    return compare_envelopes(expected, actual, TOLERANCE_PX, STROKE_REACH_PX), response.headers
 
 
 async def diff_tiles_against_reference(

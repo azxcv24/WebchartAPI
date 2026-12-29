@@ -11,13 +11,20 @@ import json
 import struct
 import threading
 import time
+from dataclasses import fields
 
 import numpy as np
 import pandas as pd
 import pytest
 
 from webchart.application import pyramid_jobs
-from webchart.application.tiles import CachedTileRenderer, PipelineTileRenderer, TileRequest
+from webchart.application.tiles import (
+    CachedTileRenderer,
+    PipelineTileRenderer,
+    TileRequest,
+    render_tile,
+    tile_drawings,
+)
 from webchart.application.windows import fetch_tile_windows, lattice_for, pyramid_dir
 from webchart.cache.memory_cache import ByteLRU
 from webchart.config import settings
@@ -171,6 +178,42 @@ def test_tiles_stream_the_completed_part_while_building(monkeypatch):
         np.testing.assert_array_equal(
             getattr(final.windows["y"].stats, field), getattr(first.windows["y"].stats, field)
         )
+
+
+def test_every_bucket_layer_kind_streams_while_building(monkeypatch):
+    """step·stem·range·stacked·ohlc도 빌드 중에 그린다. 완성 구간의 타일은 최종 피라미드와 같다."""
+    _ingest("kinds")
+    gate = _Gate(monkeypatch, after=20)
+    pyramid_jobs.schedule_pyramid_build("kinds", "x")
+    assert gate.reached.wait(10)
+    meta = get_dataset_meta("kinds")
+    lattice = lattice_for(meta, "x", settings.tile_size)
+    layers = [
+        {"kind": "step", "column": "y", "step": "mid"},
+        {"kind": "stem", "column": "z", "baseline": 0.5},
+        {"kind": "range", "columns": ["y", "z"]},
+        {"kind": "stacked_bar", "columns": ["y", "z"]},
+        {"kind": "stacked_area", "columns": ["y", "z"], "agg": "max"},
+        {"kind": "ohlc", "column": "y"},
+    ]
+    spec = ChartSpec(dataset_id="kinds", x_axis={"column": "x"}, layers=layers)
+    y_ranges = {"y": YRange(-3.0, 3.0)}
+
+    def request(meta, index):
+        return TileRequest(meta, spec, lattice, TileAddress(ZOOM, index), 1, y_ranges)
+
+    building = [tile_drawings(request(meta, index)) for index in (0, 3)]
+    assert [drawn.is_partial for drawn in building] == [False, True]
+    assert render_tile(request(meta, 3)).image[:8] == b"\x89PNG\r\n\x1a\n"
+
+    gate.release.set()
+    _wait_for_pyramid("kinds")
+    final = tile_drawings(request(get_dataset_meta("kinds"), 0))
+    for during, done in zip(building[0].drawings, final.drawings, strict=True):
+        for field in fields(done.shape):
+            np.testing.assert_array_equal(
+                getattr(during.shape, field.name), getattr(done.shape, field.name), field.name
+            )
 
 
 async def _render_all(renderer, requests):

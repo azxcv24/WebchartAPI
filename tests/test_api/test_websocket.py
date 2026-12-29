@@ -178,6 +178,43 @@ def test_select_returns_exact_range_stats(client):
     assert z["mean"] == 299.0
 
 
+def test_new_layer_kinds_stream_over_ws(client):
+    """step·stem·range·stacked·ohlc 레이어도 WS 타일로 그리고, 호버·구간 통계는 모든 컬럼을 본다."""
+    dsid = _ready_dataset(client)
+    layers = [
+        {"kind": "step", "column": "y", "step": "mid"},
+        {"kind": "stem", "column": "y", "baseline": 2.0},
+        {"kind": "range", "columns": ["y", "z"], "axis": "y2", "style": {"opacity": 0.2}},
+        {"kind": "stacked_bar", "columns": ["y", "z"], "agg": "sum", "axis": "y2"},
+        {"kind": "stacked_area", "columns": ["z", "y"], "axis": "y2"},
+        {"kind": "ohlc", "column": "y", "group_px": 16},
+    ]
+    body = {
+        "dataset_id": dsid,
+        "chart_config": {"dataset_id": dsid, "x_axis": {"column": "x"}, "layers": layers},
+        "viewport": {"x_range": [0, ROWS], "zoom": 0},
+    }
+    response = client.post("/api/v1/sessions", json=body)
+    assert response.status_code == 201, response.text
+    sid = response.json()["session_id"]
+
+    with client.websocket_connect(f"/api/v1/ws/{sid}") as ws:
+        ws.send_json({"type": "viewport", "req_id": 1, "x_range": [0, 1000], "zoom": 2,
+                      "width_px": 1000})  # fmt: skip
+        begin, tiles, end = _receive_frame(ws, 1)
+        ws.send_json({"type": "hover", "req_id": 2, "pixel_x": 421.4})
+        crosshair = ws.receive_json()
+        ws.send_json({"type": "select", "req_id": 3, "x_range": [100, 200]})
+        stats = ws.receive_json()
+
+    assert end["sent"] == len(tiles) > 0 and end["exact"] is True
+    assert all(image[:8] == b"\x89PNG\r\n\x1a\n" for _, image in tiles)
+    # y2: 쌓은 합(y + z)까지 들어가는 범위. 1000 근처 z(최대 2000)와 y를 더한 값보다 크다
+    assert begin["y_ranges"]["y2"][1] >= 2 * 1000 - 10
+    assert {p["series"] for p in crosshair["points"]} == {"y", "z"}
+    assert set(stats["series"]) == {"y", "z"}
+
+
 def test_append_pushes_update_and_reuses_untouched_tiles(client):
     sid = _session(client)
     dsid = client.get(f"/api/v1/sessions/{sid}").json()["dataset_id"]
