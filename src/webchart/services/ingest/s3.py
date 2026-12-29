@@ -26,6 +26,7 @@ from webchart.services.ingest.common import (
     temp_download_path,
     validate_remote_format,
 )
+from webchart.services.ingest.ingest_options import IngestOptions
 from webchart.services.ingest.upload import convert_to_parquet
 
 
@@ -123,4 +124,5 @@ class S3IngestBackend:
 
         await run_in_thread(_download)
         # convert_to_parquet은 끝나면 temp_path를 스스로 지운다.
-        return await run_in_thread(convert_to_parquet, temp_path, dataset_id)
+        options = IngestOptions.from_mapping(spec.options)
+        return await run_in_thread(convert_to_parquet, temp_path, dataset_id, options=options)

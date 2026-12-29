@@ -12,7 +12,7 @@ import uuid
 from pathlib import Path
 from typing import Annotated, Any
 
-from fastapi import APIRouter, BackgroundTasks, Depends, File, Query, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Query, Request, UploadFile
 from pydantic import BaseModel, Field
 
 from webchart.api.auth import (
@@ -37,6 +37,7 @@ from webchart.models.dataset import (
     RemoteSourceSpec,
 )
 from webchart.services.data import access
+from webchart.services.ingest.ingest_options import IngestOptions
 from webchart.services.ingest.upload import (
     convert_to_parquet,
     save_upload,
@@ -67,15 +68,21 @@ def _claim_new_dataset(dataset_id: str, principal: Principal, tenant: str | None
 
 @router.post("/upload", response_model=DatasetCreateResponse, status_code=202)
 async def upload_dataset(
+    request: Request,
     background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
     tenant: TenantQuery = None,
     principal: Principal = Depends(can_write),
 ):
-    """데이터 파일(CSV, Parquet, JSON, Excel)을 올린다. Parquet 변환은 백그라운드에서 한다."""
+    """데이터 파일(CSV, Parquet, JSON, Excel)을 올린다. Parquet 변환은 백그라운드에서 한다.
+
+    인제스트 옵션(encoding, delimiter, header, skip_rows, decimal, na_values, time_column,
+    time_format)은 폼 필드나 JSON 문자열 `options` 필드로 준다. 주지 않은 것은 추측한다.
+    """
     if tenant is not None and not principal.sees_all:
         raise webchart_error_to_http(ForbiddenError("tenant 지정은 운영자·admin 키만 할 수 있다"))
     try:
+        options = IngestOptions.from_form(await request.form())
         temp_path = await save_upload(file)
     except WebchartError as e:
         raise webchart_error_to_http(e)
@@ -89,7 +96,7 @@ async def upload_dataset(
         size_bytes=temp_path.stat().st_size,
     )
 
-    background_tasks.add_task(_process_upload, temp_path, dataset_id)
+    background_tasks.add_task(_process_upload, temp_path, dataset_id, options)
 
     return DatasetCreateResponse(
         dataset_id=dataset_id,
@@ -97,10 +104,12 @@ async def upload_dataset(
     )
 
 
-async def _process_upload(temp_path: Path, dataset_id: str) -> None:
+async def _process_upload(
+    temp_path: Path, dataset_id: str, options: IngestOptions | None = None
+) -> None:
     """백그라운드 작업: 업로드 파일을 Parquet로 변환한다. 실패하면 메타데이터에 에러를 기록한다."""
     try:
-        await run_in_thread(convert_to_parquet, temp_path, dataset_id)
+        await run_in_thread(convert_to_parquet, temp_path, dataset_id, options=options)
         logger.info(f"Dataset {dataset_id} processed successfully")
     except Exception as e:
         logger.error(f"Failed to process dataset {dataset_id}: {e}")
@@ -141,6 +150,7 @@ async def connect_remote(
 
     try:
         backend = get_backend(spec.uri)
+        IngestOptions.from_mapping(spec.options)  # 잘못된 인제스트 옵션은 바로 422
     except WebchartError as e:
         raise webchart_error_to_http(e)
 

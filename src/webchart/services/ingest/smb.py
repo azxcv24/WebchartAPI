@@ -24,6 +24,7 @@ from webchart.services.ingest.common import (
     temp_download_path,
     validate_remote_format,
 )
+from webchart.services.ingest.ingest_options import IngestOptions
 from webchart.services.ingest.upload import convert_to_parquet
 
 SMB_DEFAULT_PORT = 445
@@ -171,4 +172,5 @@ class SmbIngestBackend:
                 )
 
         await run_in_thread(_download)
-        return await run_in_thread(convert_to_parquet, temp_path, dataset_id)
+        options = IngestOptions.from_mapping(spec.options)
+        return await run_in_thread(convert_to_parquet, temp_path, dataset_id, options=options)

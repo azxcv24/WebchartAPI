@@ -13,6 +13,7 @@ from webchart.config import settings
 from webchart.core.errors import ConnectorError
 from webchart.models.dataset import DatasetMeta, RemoteSourceSpec
 from webchart.services.ingest.common import enforce_size, validate_remote_format
+from webchart.services.ingest.ingest_options import IngestOptions
 from webchart.services.ingest.upload import convert_to_parquet
 
 
@@ -36,7 +37,9 @@ class LocalIngestBackend:
         temp_path.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source_path, temp_path)
 
-        return convert_to_parquet(temp_path, dataset_id)
+        return convert_to_parquet(
+            temp_path, dataset_id, options=IngestOptions.from_mapping(spec.options)
+        )
 
 
 def _allowed_path(uri: str) -> Path:

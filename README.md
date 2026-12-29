@@ -79,12 +79,57 @@ WEBCHART_DATA_DIR=./data uvicorn webchart.main:app --port 8000 --ws-per-message-
 
 `--ws-per-message-deflate false`는 WebSocket 압축을 끈다. 타일은 이미 압축된 PNG라 다시 압축해도 작아지지 않고 서버 CPU만 쓴다 (Docker 이미지는 기본으로 끈다).
 
-**1. 데이터 올리기** (CSV, Parquet, JSON, Excel, TSV). 서버가 x축으로 정렬된 Parquet으로 바꿔 둔다. 정렬되지 않은 원본은 메모리를 일정하게 쓰는 바깥 정렬로 정렬한다.
+**1. 데이터 올리기** (CSV, TSV, TXT, Parquet, JSON, Excel). 서버가 x축으로 정렬된 Parquet으로 바꿔 둔다. 정렬되지 않은 원본은 메모리를 일정하게 쓰는 바깥 정렬로 정렬한다. 인코딩·구분자·헤더·숫자 표기·시간 형식은 서버가 알아서 맞추고, 추측한 것은 데이터셋 정보의 `ingest_notes`에 남긴다 (아래 표).
 
 ```bash
 curl -F file=@sensor.csv http://localhost:8000/api/v1/datasets/upload
 # {"dataset_id": "3f2c…", "status": "ingesting"}
+
+# 추측이 틀렸으면 옵션으로 지정한다 (폼 필드 또는 JSON 문자열 options 필드)
+curl -F file=@export.txt -F delimiter=semicolon -F decimal=, -F time_column=일시 \
+     http://localhost:8000/api/v1/datasets/upload
+curl -F file=@raw.csv -F 'options={"header": false, "na_values": ["-999"]}' \
+     http://localhost:8000/api/v1/datasets/upload
 ```
+
+<details>
+<summary><b>대충 넣어도 맞춰 주는 것 (자동 감지)과 옵션</b></summary>
+
+감지는 파일 앞부분 표본(1MB + 파일 곳곳의 작은 창, 첫 1000행)으로 한 번 하고, 변환은 배치마다 해서 메모리가 파일 크기와 무관하다. 확신할 때만 바꾸고, 애매하면 원래 값(글자)을 그대로 둔다. 표본 밖에서 바꾸지 못한 값은 결측이 되고 그 개수가 `ingest_notes`에 남는다.
+
+| 무엇 | 자동 감지 | 옵션 (이긴다) |
+|---|---|---|
+| 형식 | 확장자보다 내용: Parquet·xlsx 시그니처, `.txt`는 첫 글자가 `[`·`{`면 JSON | |
+| 인코딩 | UTF-8(BOM 포함), UTF-16(BOM, 또는 BOM 없는 UTF-16LE/BE), CP949(EUC-KR, 한국어 엑셀). 앞부분과 파일 곳곳이 모두 풀리는 것. 둘 다 아니면 Latin-1로 읽고 알린다 | `encoding` (예: `cp949`) |
+| 구분자 | `,` `;` 탭 `\|` 중 줄마다 칸 수가 가장 일정한 것 (`.tsv`인데 쉼표여도 맞춘다) | `delimiter` (한 글자, `tab`·`comma`·`semicolon`·`pipe`) |
+| 제목 줄 | 맨 앞의 빈 줄, 칸 하나짜리 글자 줄(“판매 보고서”), 칸이 표의 절반도 안 되는 글자 줄을 건너뛴다 (엑셀도) | `skip_rows` (헤더 앞에서 건너뛸 줄 수) |
+| 헤더 | 첫 줄의 글자 칸 아래가 숫자·시간이면 헤더. 첫 줄에 숫자·시간이 있으면 헤더가 아니라고 보고 `col_1`, `col_2`…를 붙인다 | `header` (`true`/`false`) |
+| 결측 표기 | 빈 칸, `NA`, `N/A`, `null`, `NaN`, `None`, `-`, `--`, `?`, `#N/A`, `#DIV/0!` 등 엑셀 오류 값. 숫자·시간 컬럼에서만 결측이 되고 글자 컬럼은 그대로다 | `na_values` (기본 목록에 더한다. 쉼표로 나눈 문자열이나 JSON 배열) |
+| 글자로 적힌 숫자 | `"1,234.5"`, `1.234,5`, `1,5`(`;` 구분), ` 12.5% `(→ 12.5), `₩1,000`, `1,000원`. 표본이 모두 한 표기로 읽힐 때만. `007`처럼 0으로 시작하는 코드는 글자로 둔다 | `decimal` (`.` 또는 `,`, 천 단위 구분은 다른 하나) |
+| 시간 | ISO 8601, `2024/01/02 13:00`, `2024.1.2 13:00:05`, `2024. 1. 2. 오후 3:04:05`, `3:04 PM`, `2024년 1월 2일 13시 4분`, `20240102`·`20240102 130000`·`20240102130000`, 소수 초. `01/02/2024`는 12보다 큰 자리로 일·월 순서를 정하고, 끝까지 모호하면 `/`는 월/일, `.`·`-`는 일/월로 읽고 알린다 | `time_column`, `time_format` (strptime 형식 예: `%d/%m/%Y %H:%M`, 또는 `epoch_s`·`epoch_ms`·`epoch_us`·`epoch_ns`) |
+| 숫자 시간 | 이름이 시간 같은(`time`, `ts`, `date`, `created_at`, `시간`, `일시`, `날짜` …) 숫자 컬럼이 1980~2100년의 epoch 초·밀리초·마이크로초·나노초 범위에 모두 들면 UTC 시간으로. `20240102` 같은 8·12·14자리 정수 날짜도 | 위와 같음 |
+| 날짜 + 시각 | 날짜만 있는 컬럼 하나와 시각만 있는 컬럼 하나가 있으면 합친 `날짜 시간` 컬럼을 맨 앞에 더하고 x축 정렬 기준으로 쓴다 (원래 컬럼은 남긴다) | |
+| JSON | JSON Lines, 최상위 객체 배열 `[{…}, …]`(통째로 올리지 않고 스트리밍), 여러 줄로 예쁘게 출력한 객체, 작은 열 객체 `{"col": [...]}`, 배열 하나를 감싼 객체 `{"data": [...]}` | |
+| 엑셀 | 첫 시트가 비어 있으면 처음으로 비어 있지 않은 시트. 제목 줄 건너뛰기와 헤더 찾기는 텍스트와 같다 | `skip_rows`, `header` |
+| 늦게 나온 이상값 | 텍스트는 첫 블록으로 컬럼 타입을 정한다. 뒤에 숫자가 아닌 값이 나오면 실패하는 대신 그 컬럼을 글자로 다시 읽어 값마다 바꾼다 | |
+
+- `time_column`을 주면 그 컬럼을 가장 많이 읽히는 형식으로 바꾸고 x축 정렬 기준으로 먼저 고른다. 하나도 못 읽으면 인제스트가 실패한다.
+- 원격 연결(`/connect`)은 같은 옵션을 `options`에 문자열로 준다 (커넥터 옵션과 같은 자리): `"options": {"encoding": "cp949", "header": "false"}`.
+- Parquet·ClickHouse처럼 타입이 있는 원본은 만든 쪽이 정한 타입을 믿는다: 글자 숫자·epoch·비표준 시간 형식은 추측하지 않고, 이전처럼 ISO 8601 문자열과 날짜만 시간으로 바꾼다 (명시한 옵션은 따른다).
+- JSON은 UTF-8이어야 한다.
+
+```jsonc
+// GET /api/v1/datasets/{id}
+"ingest_notes": [
+  "인코딩 CP949(EUC-KR)로 읽었다",
+  "구분자를 ';'로 읽었다",
+  "앞의 2줄(제목 등)을 건너뛰었다",
+  "`일자` 컬럼을 시간으로 바꿨다 (형식 YYYY년 M월 D일, 예: '2024년 1월 2일')",
+  "`매출` 컬럼의 값 3개는 숫자로 읽지 못해 결측으로 두었다 (예: '집계중')"
+]
+```
+
+</details>
 
 **2. 피라미드** (500만 행 이상이면 자동). 줌아웃 화면을 미리 집계해 두어 10억 행 전체 화면도 0.04초에 그린다. 인제스트가 끝나면 정렬한 x 컬럼의 피라미드를 별도 프로세스에서 만든다. 원본이 x 순서로 저장되어 있어 피라미드는 왼쪽부터 완성되고, **만드는 동안에도 완성된 구간부터 정확한 타일을 스트리밍한다** (1억 행: 3.6초에 첫 화면 8%, 1초마다 이어서, 31초에 완성). 빌드 프로세스가 막 뜨는 첫 몇 초에는 `503 PYRAMID_BUILDING`(Retry-After)이 올 수 있고, 뷰어는 알아서 다시 요청한다. 선·영역·막대·밀도(scatter, heatmap) 모두 같다. 정적 이미지는 완성될 때까지 503이다. 다른 x 컬럼으로 그릴 때는 직접 만든다.
 
@@ -267,8 +312,8 @@ python -m webchart.cli keys revoke key_…
 
 | Method | Endpoint | 설명 |
 |---|---|---|
-| POST | `/api/v1/datasets/upload` | 파일 업로드. 정렬된 Parquet으로 변환 (백그라운드) |
-| POST | `/api/v1/datasets/connect` | 원격 소스: S3, HTTP, FTP, SFTP, SMB, ClickHouse, 로컬 파일(운영자만) |
+| POST | `/api/v1/datasets/upload` | 파일 업로드. 정렬된 Parquet으로 변환 (백그라운드). 인제스트 옵션은 폼 필드나 `options` JSON |
+| POST | `/api/v1/datasets/connect` | 원격 소스: S3, HTTP, FTP, SFTP, SMB, ClickHouse, 로컬 파일(운영자만). 인제스트 옵션은 `options`에 |
 | GET | `/api/v1/datasets`, `/{id}`, `/{id}/schema`, `/{id}/preview` | 조회 |
 | POST | `/api/v1/datasets/{id}/pyramid` | 피라미드 빌드 (500만 행 이상은 인제스트 뒤 정렬 컬럼에 자동) |
 | POST | `/api/v1/datasets/{id}/rows` | 실시간 추가 `{"columns": {"ts": [...], "temp": [...]}}` |
