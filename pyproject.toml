@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "webchart"
-version = "0.3.0"
+version = "0.4.0"
 description = "대용량 데이터를 왜곡 없이 그리는 서버사이드 차트 엔진 (픽셀 정렬 M4 집계, 타일 스트리밍)"
 readme = "README.md"
 license = "MIT"

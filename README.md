@@ -69,7 +69,7 @@ docker compose up -d
 
 # 또는 공개 이미지 (linux/amd64, arm64). Redis 주소는 WEBCHART_REDIS_URL로 준다
 docker run -d -p 8000:8000 -e WEBCHART_REDIS_URL=redis://<redis-host>:6379/0 \
-    ghcr.io/azxcv24/webchartapi:0.3.0
+    ghcr.io/azxcv24/webchartapi:0.4.0
 
 # 또는 직접
 pip install -e .                    # S3·FTP·SFTP·SMB·ClickHouse 커넥터까지: pip install -e ".[connectors]"
